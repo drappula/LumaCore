@@ -6,6 +6,7 @@
 #include "hooks/client/IpcMethodLoader.h"
 #include "runtime/Logger.h"
 #include "runtime/RuntimeHttp.h"
+#include "patterns/PatternSources.h"
 #include "core/entry.h"
 
 #include <toml++/toml.hpp>
@@ -97,58 +98,8 @@ namespace IpcLoader {
         }
 
         std::filesystem::path CachePathForSha(const std::string& sha) {
-            return std::filesystem::path(SteamInstallPath) / "lumacore" / "pattern" / kIPCSubdir / (sha + ".toml");
-        }
-
-        std::string StitchGitflicBlobLines(std::string_view body) {
-            constexpr std::string_view kKey = "\"blobLines\"";
-            size_t k = body.find(kKey);
-            if (k == std::string_view::npos) return {};
-            size_t arrStart = body.find('[', k);
-            if (arrStart == std::string_view::npos) return {};
-            std::string out;
-            out.reserve(body.size() / 2);
-            size_t pos = arrStart + 1;
-            const std::string_view bodyKey = "\"body\"";
-            while (pos < body.size()) {
-                size_t bk = body.find(bodyKey, pos);
-                if (bk == std::string_view::npos) break;
-                size_t arrEnd = body.find(']', pos);
-                if (arrEnd != std::string_view::npos && bk > arrEnd) break;
-                size_t colon = body.find(':', bk + bodyKey.size());
-                if (colon == std::string_view::npos) break;
-                size_t q1 = body.find('"', colon);
-                if (q1 == std::string_view::npos) break;
-                std::string line;
-                line.reserve(64);
-                bool escaped = false;
-                size_t p = q1 + 1;
-                for (; p < body.size(); ++p) {
-                    char c = body[p];
-                    if (escaped) {
-                        switch (c) {
-                            case 'n': line.push_back('\n'); break;
-                            case 't': line.push_back('\t'); break;
-                            case 'r': line.push_back('\r'); break;
-                            case '"': line.push_back('"');  break;
-                            case '\\': line.push_back('\\'); break;
-                            case '/': line.push_back('/');  break;
-                            default:  line.push_back(c);    break;
-                        }
-                        escaped = false;
-                        continue;
-                    }
-                    if (c == '\\') { escaped = true; continue; }
-                    if (c == '"') break;
-                    line.push_back(c);
-                }
-                if (p >= body.size()) break;
-                if (!out.empty()) out.push_back('\n');
-                out.append(line);
-                pos = p + 1;
-                if (out.size() > (1u << 20)) break;
-            }
-            return out;
+            return PatternSources::CacheRoot(std::filesystem::path(SteamInstallPath))
+                 / kIPCSubdir / (sha + ".toml");
         }
 
         void WriteCache(const std::filesystem::path& cachePath, std::string_view body) {
@@ -161,14 +112,8 @@ namespace IpcLoader {
         }
 
         bool FetchFromNetwork(const std::string& sha, std::string& bodyOut) {
-            const std::string ghUrl = "https://raw.githubusercontent.com/michelegoku3/MigoReleases/pattern/"
-                                      + std::string(kIPCSubdir) + "/" + sha + ".toml";
-            const std::string cdnUrl = "https://cdn.jsdelivr.net/gh/michelegoku3/MigoReleases@pattern/"
-                                       + std::string(kIPCSubdir) + "/" + sha + ".toml";
-            const std::string gfUrl = "https://gitflic.ru/api/project/midrags/steam-auto-pt/blob?branch=pattern&file="
-                                      + std::string(kIPCSubdir) + "/" + sha + ".toml";
-
-            for (const auto& url : {ghUrl, cdnUrl}) {
+            for (const auto& mirror : PatternSources::kMirrors) {
+                const std::string url = PatternSources::Url(mirror, "ipc", "steamclient", sha);
                 LOG_IPC_DEBUG("IpcLoader: fetching ipc_methods from {}", url);
                 auto resp = RuntimeHttp::Get(url);
                 if (!resp.networkError && resp.status == 200 && !resp.body.empty()) {
@@ -177,19 +122,7 @@ namespace IpcLoader {
                 }
                 if (resp.status == 404) {
                     LOG_WARN("IpcLoader: mirror has no such file (HTTP 404): {}", url);
-                    break;
                 }
-            }
-
-            LOG_IPC_DEBUG("IpcLoader: fetching ipc_methods from gitflic");
-            auto gfResp = RuntimeHttp::Get(gfUrl);
-            if (!gfResp.networkError && gfResp.status == 200 && !gfResp.body.empty()) {
-                std::string stitched = StitchGitflicBlobLines(gfResp.body);
-                if (!stitched.empty()) {
-                    bodyOut = std::move(stitched);
-                    return true;
-                }
-                LOG_WARN("IpcLoader: gitflic stitch failed");
             }
 
             return false;

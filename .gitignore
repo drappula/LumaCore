@@ -49,3 +49,10 @@ compile_commands.json
 
 # --- Binari precompilati committati per errore -----------------
 source/*.dll
+
+# --- Artefatti di test e probe locali -------------------------
+manifest-contract-tests/
+build_console_out.txt
+.probe/
+.openchamber/
+.workbuddy-ai/

@@ -6,6 +6,7 @@
 #include "ByteScan.h"
 
 #include "patterns/PatternFetcher.h"
+#include "patterns/SignatureScan.h"
 #include "runtime/Logger.h"
 
 #include <windows.h>
@@ -75,9 +76,14 @@ bool ParseSig(const char* str, std::vector<std::uint8_t>& bytes,
     return !bytes.empty();
 }
 
-// Scan the loaded module image for the pattern, using memchr on the first
-// concrete (non-wildcard) byte as an anchor. memchr is far faster than a
-// byte-by-byte walk on a 26 MB DLL. Returns the address of the first hit.
+// Scan the loaded module image for the pattern.
+//
+// Returns the address only when exactly one match exists. A duplicated stub or
+// a mid-block fragment that also satisfies the signature used to be accepted
+// silently — the hook then landed on an address Steam never calls, or calls
+// with a different frame, and the failure surfaced much later as a crash with
+// no LumaCore frame on the stack. Refusing is the cheaper mistake: the hook is
+// skipped and reported, and the signature gets tightened.
 void* ScanModule(HMODULE module,
                  const std::vector<std::uint8_t>& bytes,
                  const std::vector<std::uint8_t>& mask) {
@@ -91,37 +97,23 @@ void* ScanModule(HMODULE module,
 
     const auto* base    = static_cast<const std::uint8_t*>(modInfo.lpBaseOfDll);
     const SIZE_T imgSize = modInfo.SizeOfImage;
-    const SIZE_T patLen  = bytes.size();
-    if (imgSize < patLen) return nullptr;
+    if (imgSize < bytes.size()) return nullptr;
 
-    // Find the first concrete byte to use as the memchr anchor.
-    SIZE_T  anchorOff  = SIZE_T(-1);
-    std::uint8_t anchorByte = 0;
-    for (SIZE_T k = 0; k < patLen; ++k) {
-        if (mask[k]) { anchorOff = k; anchorByte = bytes[k]; break; }
-    }
-    if (anchorOff == SIZE_T(-1)) return nullptr;  // all wildcards
-
-    const SIZE_T scanEnd = imgSize - patLen;
-    const auto* scanFrom = base + anchorOff;
-    SIZE_T left = scanEnd + 1;
-
-    while (left) {
-        const auto* aHit = static_cast<const std::uint8_t*>(
-            std::memchr(scanFrom, anchorByte, left));
-        if (!aHit) break;
-
-        const auto* start = aHit - anchorOff;
-        bool ok = true;
-        for (SIZE_T j = 0; j < patLen; ++j) {
-            if (mask[j] && start[j] != bytes[j]) { ok = false; break; }
-        }
-        if (ok) return const_cast<std::uint8_t*>(start);
-
-        SIZE_T consumed = static_cast<SIZE_T>(aHit + 1 - scanFrom);
-        if (consumed >= left) break;
-        left    -= consumed;
-        scanFrom = aHit + 1;
+    const auto result = LumaCore::pattern::FindUniqueSignatureMatch(base, imgSize, bytes, mask);
+    switch (result.status) {
+    case LumaCore::pattern::ScanStatus::Unique:
+        return const_cast<std::uint8_t*>(base + result.offset);
+    case LumaCore::pattern::ScanStatus::Ambiguous:
+        LOG_WARN("ByteSearch: pattern is ambiguous in {} (matches at +0x{:X} and +0x{:X}); "
+                 "refusing to hook either - tighten the signature",
+                 ModuleBasename(module), result.offset, result.secondOffset);
+        return nullptr;
+    case LumaCore::pattern::ScanStatus::NotFound:
+        return nullptr;
+    case LumaCore::pattern::ScanStatus::Invalid:
+        LOG_WARN("ByteSearch: pattern unusable in {} (empty, all-wildcard, or mask/byte mismatch)",
+                 ModuleBasename(module));
+        return nullptr;
     }
     return nullptr;
 }

@@ -14,27 +14,66 @@ verbose = true
 paths = []
 
 [manifest_fetch]
-# URL chain for depot manifest downloads, tried in order until one returns 200.
-# {gid} is replaced with the manifest GID at request time.
-# The first built-in provider needs a compatibility User-Agent; LumaCore adds it internally.
-urls = [
-    "https://manifest.opensteamtool.com/{gid}",
-    "https://manifest.steam.run/api/manifest/{gid}",
-    "http://gmrc.wudrm.com/manifest/{gid}",
-]
-# Max seconds to wait per provider before trying the next one
+# Optional request-code compatibility, separate from manifest files.
+# No default code mirrors. Templates accept {appid}, {depotid}, {gid}.
+urls = []
+# Total request-code deadline, including fallback providers.
 timeout_sec = 12
-# Trusted host allowlist — responses from other hosts are rejected
-trusted_hosts = [
-    "manifest.opensteamtool.com",
-    "manifest.steam.run",
-    "gmrc.wudrm.com",
-]
+
+[manifest_update]
+# Opt in from SteaMidra's Auto LC Setup or here. This does not remove pins.
+# Source names, tried in order:
+#   free      "Free Sources": luatools -> manifestdex -> steamrun -> wudrm,
+#             first verified manifest wins. The only free option SteaMidra offers.
+#   luatools  raw manifest archive (archive_url template)
+#   hubcap    authenticated single-manifest API
+#   ryuu      authenticated app bundle
+#   custom    archive_url only
+# manifestdex, steamrun and wudrm are also accepted as standalone source names
+# for debugging a single route; Free Sources is what users configure.
+enabled = false
+sources = ["free", "hubcap", "ryuu"]
+preseed_wait_ms = 5000
+request_deadline_sec = 60
+provider_timeout_sec = 15
+max_manifest_bytes = 67108864
+max_bundle_bytes = 134217728
+negative_ttl_sec = 600
+credentials_file = "lumacore/provider_credentials.dat"
+ryuu_credential_type = "premium"
+# Raw download template for luatools/custom. DepotBox is metadata-only.
+archive_url = "https://manifest.luastools.xyz/m/{depotid}/{gid}"
+# Free Sources routes, in chain order. The mirrors return a manifest request
+# code; the manifest itself comes from the Steam content server named by the
+# directory service.
+free_wudrm_url = "https://gmrc.wudrm.com/manifest/{gid}"
+free_manifestdex_url = "https://manifest.manifestdex.com/{gid}"
+free_steamrun_url = "https://manifest.steam.run/api/manifest/{gid}"
+cdn_directory_url = "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=0"
+cdn_manifest_url = "https://{host}/depot/{depotid}/manifest/{gid}/5/{code}"
+free_code_timeout_sec = 6
+# ManifestDeX 403s any other User-Agent; keep these unless a mirror re-gates.
+free_manifestdex_user_agent = "ManifestDeX/1.0"
+free_steamrun_user_agent = "Valve/Steam HTTP Client 1.0"
+free_wudrm_user_agent = "curl/7.88.1"
+# Other cache directories are read sources. Publication always uses root depotcache.
+local_sources = []
+backup_enabled = false
+restore_on_start = false
+# Experimental until the transient PICS-empty failure path is reproduced.
+empty_depot_guard = false
+# When manifest_update is absent, explicit manifest_fetch.archive_enabled,
+# archive_url and archive_dir settings migrate to one custom source.
 
 [pattern_fetch]
 # Custom mirror URL for per-build pattern TOMLs. {subdir} = steamclient or
 # steamui, {sha} = lowercase hex SHA-256 of the DLL. Leave empty to use
-# the default GitHub + jsDelivr + local cache chain.
+# LuaTools' steam-monitor feed, followed by its GitHub and jsDelivr mirrors.
+# Native patterns use branch pattern; IPC metadata uses branch ipc/steamclient.
+# LuaTools publishes fewer names than LumaCore hooks, so the native fetcher
+# merges the wider MigoReleases table for the same DLL hash after it.
+# Cache: <Steam>/lumacore/pattern/luatools/ (separate from older pattern feeds).
+# gitflic_enabled is obsolete; LuaTools replaces that fallback.
 mirror = ""
 
 [stats]
@@ -53,6 +92,18 @@ x64 = ""
 # Inject LumaCorePayload.dll into online-fix game processes for EOS bridge
 inject_enabled = true
 
+# Tell friends the real game name while the session stays masked as 480 on the
+# wire. false leaves the masked game showing as "Spacewar" on the friends list.
+show_presence = true
+
+# Per-app overrides. Exact appids, empty list = no opinion.
+#   mask_apps     run these apps masked even without the -onlinefix flag
+#   presence_apps limit the name override to these apps (empty = every app)
+#   exclude_apps  never mask these apps; beats mask_apps and -onlinefix
+mask_apps = []
+presence_apps = []
+exclude_apps = []
+
 [boot]
 # Show a diagnostic popup with Steam build ID and steamclient SHA256 when
 # patterns can't load (new Steam build, network down, GitHub cache miss).
@@ -65,3 +116,13 @@ diagnostic_popup = true
 # has no manual stub flag set. Set to false to disable automatic bypass
 # (manual flag override in the Lua pattern still works).
 auto_enabled = false
+
+[dev]
+# CEF DevTools port for the Steam UI. Non-zero makes LumaCore append
+# --remote-debugging-port=127.0.0.1:<port> to the steamwebhelper browser
+# process. Used to inject UI scripts at runtime (and on every document load)
+# instead of patching steamui/index.html, which Steam's startup file
+# verification keeps restoring; also gives a live DOM debugger.
+# Security: any local process that can reach the port can drive the UI's
+# SteamClient surface. Leave at 0 unless you are actively debugging.
+cef_debug_port = 0

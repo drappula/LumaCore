@@ -89,10 +89,6 @@ namespace Handlers::DepotFallback {
                     const uint8_t* pBody, uint32_t cbBody);
 }
 
-namespace Handlers::FamilySharing {
-    void ClearBody(const uint8_t*, uint32_t);
-}
-
 namespace Handlers::OnlineFix {
     bool HandleSend(const uint8_t* pBody, uint32_t cbBody);
 }

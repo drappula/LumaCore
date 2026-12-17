@@ -278,6 +278,7 @@ namespace {
         StatsGuard guard(f.statsCall, hPipe);
 
         const bool ok = oIPCProcessMessage(pServer, hPipe, pRead, pWrite);
+        SteamCapture::DrainMainThreadWork("IPCProcessMessage");
 
         if (!ok || !f.handler) return ok;
 

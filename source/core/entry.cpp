@@ -10,6 +10,7 @@
 #include "hooks/client/IpcMethodLoader.h"
 #include "hooks/client/IpcDispatch.h"
 #include "hooks/client/IpcHooks.h"
+#include "hooks/client/OnlineFixInject.h"
 #include "hooks/client/DenuvoAuthenticator.h"
 #include "patterns/PatternFetcher.h"
 #include "runtime/DirWatch.h"
@@ -18,6 +19,9 @@
 #include "runtime/IpcSpecLoader.h"
 #include "runtime/BootDiag.h"
 #include "runtime/LibraryInjector.h"
+#include "runtime/ManifestFetch.h"
+#include "runtime/ManifestRetry.h"
+#include <filesystem>
 
 #include <atomic>
 #include <mutex>
@@ -126,7 +130,39 @@ namespace CoreInit {
     // -- Steam client module -------------------------------------------------
     namespace Diversion {
 
-        // Load the original Steam DLL by its absolute path and make it the
+        namespace {
+
+            // How long the bootstrap worker waits for Steam to map its own
+            // client. Steam maps steamclient64.dll early in its boot, so this
+            // budget is only spent in full on a pathological start. Safe to
+            // block: Bootstrap::Run already runs off DllMain, never under the
+            // loader lock.
+            constexpr DWORD kSteamclientAttachTimeoutMs = 10000;
+            constexpr DWORD kSteamclientAttachPollMs    = 100;
+
+            // Return Steam's OWN mapping of steamclient64.dll, never a copy.
+            // A module of the same name mapped from another directory is
+            // rejected and waited past: hooking it would look installed and
+            // never be called.
+            HMODULE WaitForMappedSteamclient(const char* expectedPath)
+            {
+                const ULONGLONG start = GetTickCount64();
+                for (;;) {
+                    if (HMODULE mapped = GetModuleHandleA("steamclient64.dll")) {
+                        char mappedPath[MAX_PATH] = {};
+                        const DWORD len = GetModuleFileNameA(mapped, mappedPath, MAX_PATH);
+                        if (len > 0 && len < MAX_PATH && _stricmp(mappedPath, expectedPath) == 0)
+                            return mapped;
+                    }
+                    if (GetTickCount64() - start >= kSteamclientAttachTimeoutMs)
+                        return nullptr;
+                    Sleep(kSteamclientAttachPollMs);
+                }
+            }
+
+        } // namespace
+
+        // Attach the original Steam DLL by its absolute path and make it the
         // sole hook target. Do not copy it, rename it, or redirect SteamUI to
         // a second image: Steam and LumaCore must share this exact HMODULE.
         bool PrepareAndLoad()
@@ -149,23 +185,42 @@ namespace CoreInit {
             sprintf_s(ConfigPath, MAX_PATH, "%s\\lumacore.toml", SteamInstallPath);
             sprintf_s(PayloadPath, MAX_PATH, "%s\\LumaCorePayload.dll", SteamInstallPath);
 
-            diversion_hModule = LoadLibraryA(SteamclientPath);
-            if (!diversion_hModule) {
-                const DWORD err = GetLastError();
-                LOG_COREIN_ERROR("\"stage\" \"Steamclient\" \"err\" \"load-original-failed\" \"path\" \"{}\" winerr={}",
-                                 SteamclientPath, err);
-                HookStatus::SetDiversionState(false, "load-original-failed");
-                return false;
+            // ── Attach, do not load ─────────────────────────────────
+            // LoadLibraryA on the client from here initializes it out of
+            // Steam's boot order and crashes steam.exe inside VCRUNTIME140
+            // before the login screen, so wait for Steam's own mapping and
+            // hook that handle instead.
+            diversion_hModule = WaitForMappedSteamclient(SteamclientPath);
+            if (diversion_hModule) {
+                HookStatus::SetSteamclientAttachState("live-mapped");
+                LOG_COREIN_INFO("\"stage\" \"Steamclient\" \"act\" \"attach-live-mapped\" \"path\" \"{}\" \"module\" 0x{:X}",
+                                SteamclientPath, reinterpret_cast<uintptr_t>(diversion_hModule));
+            } else {
+                // Budget spent with no Steam mapping. Keep the old load path so
+                // a very slow start still boots; delete this leg once a cold
+                // start is verified to attach live on every run.
+                HookStatus::SetSteamclientAttachState("loaded-fallback");
+                LOG_COREIN_WARN("\"stage\" \"Steamclient\" \"act\" \"live-not-mapped\" \"budget_ms\" {} \"fallback\" \"loadlibrary\"",
+                                kSteamclientAttachTimeoutMs);
+                diversion_hModule = LoadLibraryA(SteamclientPath);
+                if (!diversion_hModule) {
+                    const DWORD err = GetLastError();
+                    HookStatus::SetSteamclientAttachState("unavailable");
+                    LOG_COREIN_ERROR("\"stage\" \"Steamclient\" \"err\" \"load-original-failed\" \"path\" \"{}\" winerr={}",
+                                     SteamclientPath, err);
+                    HookStatus::SetDiversionState(false, "load-original-failed");
+                    return false;
+                }
             }
 
             // ── Module-identity assertion ───────────────────────────
-            // Ported from Aether's Diversion::LiveSteamclientMapped().
-            // A successful LoadLibraryA is NOT proof that we hooked the
-            // module Steam actually uses: a same-named DLL mapped from
-            // another directory (or a stale copied image) would take the
-            // hooks and never be called. Compare the mapped module's own
-            // path against the Steam-root path we asked for, and publish
-            // the verdict so status.json can settle the question alone.
+            // A handle resolving is NOT proof that we hooked the module Steam
+            // actually uses: a same-named DLL mapped from another directory
+            // (or a stale copied image) would take the hooks and never be
+            // called. Compare the mapped module's own path against the
+            // Steam-root path we asked for, and publish the verdict so
+            // status.json can settle the question alone. The live attach path
+            // already filtered on this, so it only fires for the fallback leg.
             char modulePath[MAX_PATH] = {};
             const DWORD modulePathLen =
                 GetModuleFileNameA(diversion_hModule, modulePath, MAX_PATH);
@@ -237,16 +292,38 @@ namespace CoreInit {
         {
             Logger::Init(selfModule);
 
-            // Compute SteamInstallPath and ConfigPath early
+            // Compute Steam paths early so the Lua scan and payload injector
+            // can start before the pattern fetch.
             if (GetModuleFileNameA(selfModule, SteamInstallPath, MAX_PATH)) {
                 char* ls = strrchr(SteamInstallPath, '\\');
                 if (ls) *ls = '\0';
             }
             sprintf_s(ConfigPath, MAX_PATH, "%s\\lumacore.toml", SteamInstallPath);
+            sprintf_s(LuaDir, MAX_PATH, "%s\\config\\stplug-in", SteamInstallPath);
+            sprintf_s(PayloadPath, MAX_PATH, "%s\\LumaCorePayload.dll", SteamInstallPath);
 
-            // Load config and init ALL module loggers before any LOG_COREIN_* call
+            // Load config before any LOG_COREIN_* call
             Settings::Load(ConfigPath);
+
+            // steam.exe spawns the steamwebhelper browser ~1s after process
+            // start, while the pattern fetch below takes several seconds. Hook
+            // process creation now, otherwise the CEF DevTools flag
+            // ([dev] cef_debug_port) never reaches that first helper.
+            OnlineFixInject::InstallSpawnHooks();
+
+            // The helper also has to receive LumaCorePayload.dll before CEF
+            // reads steamui\index.html (~5s in); that payload serves our
+            // patched document in place of Steam's own file.
+            OnlineFixInject::StartWebHelperInjector();
+
             Logger::InitModules();
+            ManifestRetry::Prepare(std::filesystem::path(SteamInstallPath));
+
+            std::vector<std::string> watchDirs = Settings::luaPaths;
+            watchDirs.push_back(std::string(LuaDir));
+            for (const auto& dir : watchDirs)
+                LuaLoader::ParseDirectory(dir);
+            SteamCapture::MarkLuaLoaded();
 
             LOG_COREIN_INFO("\"stage\" \"Bootstrap\" \"act\" \"start\" \"build\" \"{} {}\"", __DATE__, __TIME__);
             HookStatus::SetStartupPhase("start");
@@ -336,11 +413,6 @@ namespace CoreInit {
             HookStatus::SetStartupPhase("installing_hooks");
             SteamUI::CoreHook();
 
-            std::vector<std::string> watchDirs = Settings::luaPaths;
-            watchDirs.push_back(std::string(LuaDir));
-            for (const auto& dir : watchDirs)
-                LuaLoader::ParseDirectory(dir);
-
             SteamCapture::TryStartupPackageInjection("lua-loaded");
 
             DirWatch::Start(watchDirs);
@@ -350,6 +422,10 @@ namespace CoreInit {
 
             // ── Denuvo authorization state machine ──────────────────
             DenuvoAuth::Init();
+
+            wchar_t activeModule[32768]{};
+            if (GetModuleFileNameW(diversion_hModule, activeModule, 32768))
+                ManifestFetch::Start(std::filesystem::path(activeModule).parent_path());
 
             LumaCore::Attach();
             g_HooksInstalled.store(true);
@@ -397,18 +473,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD dwReason, PVOID pvReserved)
         // never loses the captured events. Defensive write-and-return.
         Diagnostics::DumpForDetach();
 #endif
-        if (g_InitThread) {
-            WaitForSingleObject(g_InitThread, 5000);
-            CloseHandle(g_InitThread);
-            g_InitThread = nullptr;
-        }
-        if (g_HooksInstalled.load()) {
-            DirWatch::Stop();
-            if (pvReserved == nullptr) {
-                SteamUI::CoreUnhook();
-                LumaCore::Detach();
-            }
-        }
+        // The module is pinned. Process termination needs no joining; explicit
+        // shutdown runs through LumaCoreShutdown before any unload attempt.
+        if (g_InitThread) { CloseHandle(g_InitThread); g_InitThread = nullptr; }
     }
 
     return TRUE;
@@ -423,4 +490,11 @@ void DispatchSteamUiPatternFetch() {
         }, nullptr, 0, nullptr);
         if (h) CloseHandle(h);
     });
+}
+
+extern "C" __declspec(dllexport) void LumaCoreShutdown() {
+    if (g_InitThread) WaitForSingleObject(g_InitThread, INFINITE);
+    DirWatch::Stop();
+    LumaCore::Detach();
+    g_HooksInstalled = false;
 }

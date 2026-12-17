@@ -63,9 +63,37 @@ enum class EAppReleaseState
 	Released = 4
 };
 
+// EAppOwnershipFlags — the ownership word Steam keeps on CSteamApp.
+//
+// The full bit set is spelled out for two reasons: LumaCore writes exactly one
+// bit into this dword, and it reads the whole word to prove the offset has not
+// moved (any bit above the highest one defined here means the dword under the
+// offset is not this field). See hooks/ui/AppOverviewPolicy.h.
 enum EAppOwnershipFlags
 {
-	k_EAppOwnershipFlags_None = 0
+	k_EAppOwnershipFlags_None                      = 0x00000000,
+	k_EAppOwnershipFlags_Owned                     = 0x00000001,
+	k_EAppOwnershipFlags_AutoGrant                 = 0x00000002,
+	k_EAppOwnershipFlags_LicensePending            = 0x00000004,
+	k_EAppOwnershipFlags_LicenseExpired            = 0x00000008,
+	k_EAppOwnershipFlags_Complimentary             = 0x00000010,
+	k_EAppOwnershipFlags_Free                      = 0x00000020,
+	k_EAppOwnershipFlags_RegionRestricted          = 0x00000040,
+	k_EAppOwnershipFlags_Borrowed                  = 0x00000080,
+	k_EAppOwnershipFlags_FreeWeekend               = 0x00000100,
+	k_EAppOwnershipFlags_Rental                    = 0x00000200,
+	k_EAppOwnershipFlags_InvalidPlatform           = 0x00000400,
+	k_EAppOwnershipFlags_PendingGift               = 0x00000800,
+	k_EAppOwnershipFlags_RentalExpired             = 0x00001000,
+	k_EAppOwnershipFlags_Retail                    = 0x00002000,
+	k_EAppOwnershipFlags_SiteLicense               = 0x00004000,
+	k_EAppOwnershipFlags_LegacyFreeSub             = 0x00008000,
+	k_EAppOwnershipFlags_InvalidSubscription       = 0x00010000,
+	k_EAppOwnershipFlags_NotInUserLicenseList      = 0x00020000,
+	k_EAppOwnershipFlags_FamilySharing             = 0x00040000,
+	k_EAppOwnershipFlags_FamilyPurchaseRestriction = 0x00080000,
+	k_EAppOwnershipFlags_TimedTrial                = 0x00100000,
+	k_EAppOwnershipFlags_TimedTrialExpired         = 0x00200000
 };
 
 enum class EGameIDType

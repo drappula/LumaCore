@@ -14,11 +14,13 @@
 #include "runtime/Ticket.h"
 #include "hooks/client/OnlineFixInject.h"
 #include "hooks/client/DecryptionKeyHook.h"
+#include "config/Settings.h"
 #include "core/entry.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
 #include <string_view>
 #include <thread>
 #include <unordered_set>
@@ -42,8 +44,7 @@ namespace {
     // Resolve-only (no int3).
     #define VEH_TRACK_LIST(X)            \
         X(CUtlBufferEnsureCapacity)      \
-        X(CUtlMemoryGrow)               \
-        X(ProcessPendingLicenseUpdates)
+        X(CUtlMemoryGrow)
 
     // ── generated declarations ───────────────────────────────────────────────
     VEH_GRAB_LIST(VEH_DECL_CAPTURE)
@@ -59,6 +60,19 @@ namespace {
     std::atomic<bool> g_startupInjectionDone{false};
     std::atomic<bool> g_startupRetryThreadStarted{false};
     std::atomic<uint32> g_startupPackageMissLogs{0};
+
+    // Main-thread dispatch queue: package 0 mutations and license refreshes
+    // are requested from any thread (DirWatch, startup retry) and drained only
+    // on steamclient's main thread from hooked functions.
+    std::mutex g_licenseQueueMutex;
+    std::atomic_bool g_licenseRefreshPending{false};
+    std::atomic_bool g_startupWorkPending{false};
+    std::atomic_bool g_startupRefreshPending{false};
+    std::string g_licenseRefreshReason;
+    std::string g_startupWorkReason;
+    std::atomic<uint32> g_steamMainThreadId{0};
+    std::atomic_bool g_luaLoadComplete{false};
+    thread_local int t_mainThreadDrainDepth = 0;
 
     // Forward declaration
     void TryStartupInjection(const char* reason);
@@ -256,7 +270,9 @@ namespace {
             LOG_PACKAGE_INFO("MarkLicenseAsChanged: pCUser captured, package 0 marked for reload");
         }
         TryStartupInjection("mark-license");
-        return oMarkLicenseAsChanged(pThis, packageId, bReloadAll);
+        int64 result = oMarkLicenseAsChanged(pThis, packageId, bReloadAll);
+        SteamCapture::DrainMainThreadWork("MarkLicenseAsChanged");
+        return result;
     }
 
     // ── GetPackageInfo Detours hook ───────────────────────────────────────────
@@ -268,10 +284,20 @@ namespace {
                              reinterpret_cast<uint64_t>(pThis));
         }
         PackageInfo* result = oGetPackageInfo(pThis, packageId, p3);
-        if (packageId == 0 && result && !g_startupInjectionDone.load(std::memory_order_acquire)) {
+        if (packageId == 0 && result && !g_startupInjectionDone.load(std::memory_order_acquire)
+            && g_luaLoadComplete.load(std::memory_order_acquire)) {
             PackagePatch::InjectIntoPackage0(result, LuaLoader::GetAllDepotIds(), "getpackageinfo-capture");
             TryStartupInjection("getpackageinfo-capture");
         }
+        SteamCapture::DrainMainThreadWork("GetPackageInfo");
+        return result;
+    }
+
+    // Hook ProcessPendingLicenseUpdates so queued hot-reload work drains on
+    // the same thread Steam uses for license processing.
+    LM_HOOK(ProcessPendingLicenseUpdates, bool, void* pUser) {
+        bool result = oProcessPendingLicenseUpdates(pUser);
+        SteamCapture::DrainMainThreadWork("ProcessPendingLicenseUpdates");
         return result;
     }
 
@@ -300,8 +326,19 @@ namespace {
         return pPkg;
     }
 
+    bool RefreshLicensesOnSteamThread(const char* reason) {
+        if (!g_pCUser || !oMarkLicenseAsChanged || !oProcessPendingLicenseUpdates)
+            return false;
+        oMarkLicenseAsChanged(g_pCUser, 0, true);
+        oProcessPendingLicenseUpdates(g_pCUser);
+        HookStatus::SetPackageState(false, false, false, true);
+        LOG_PACKAGE_INFO("RefreshLicenses: {} applied on steamclient main thread", reason ? reason : "refresh");
+        return true;
+    }
+
     void TryStartupInjection(const char* reason) {
         if (g_startupInjectionDone.load(std::memory_order_acquire)) return;
+        if (!g_luaLoadComplete.load(std::memory_order_acquire)) return;
         const char* safeReason = reason ? reason : "startup";
         HookStatus::RecordStartupPackageRetry(safeReason);
 
@@ -335,12 +372,18 @@ namespace {
         LOG_PACKAGE_INFO("TryStartupInjection: reason={} done, verified {} Lua ids in package 0{}",
                          safeReason, additions.size(),
                          g_pCUser ? "" : " (local-only)");
+        if (g_pCUser) {
+            if (!RefreshLicensesOnSteamThread("startup-injection"))
+                g_startupRefreshPending.store(true, std::memory_order_release);
+        } else {
+            g_startupRefreshPending.store(true, std::memory_order_release);
+        }
     }
 
     DWORD WINAPI StartupInjectionRetryThread(LPVOID) {
         for (int i = 0; i < 150; ++i) {
             if (g_startupInjectionDone.load(std::memory_order_acquire)) break;
-            TryStartupInjection("post-hooks-retry");
+            SteamCapture::TryStartupPackageInjection("post-hooks-retry");
             if (g_startupInjectionDone.load(std::memory_order_acquire)) break;
             Sleep(i < 40 ? 250 : 1000);
         }
@@ -425,6 +468,9 @@ namespace {
                 }
                 const bool probeSteamStub = steamStubProbe.valid && steamStubProbe.routeAccepted;
                 const bool detectedSteamStub = knownSteamStub || probeSteamStub;
+                // Checked before any mask decision: a crack that spoofs Spacewar
+                // itself must not be masked a second time by the client.
+                const bool foreignMask = OnlineFixInject::ForeignMaskPresent(exePath, workDir);
                 const std::string steamStubSource = knownSteamStub ? "known-list" :
                     (steamStubProbe.valid && steamStubProbe.detected ? "pre-spawn-probe" : "none");
                 const std::string steamStubMethod = knownSteamStub ? "known-list" :
@@ -463,17 +509,28 @@ namespace {
                                   steamStubMethod);
                 }
 
-                bool steamStubAuto = SteamStubAuto::ShouldActivate(appId, hasDepot, owned,
+                const bool excludedApp =
+                    std::find(Settings::onlineFixExcludeApps.begin(), Settings::onlineFixExcludeApps.end(),
+                              static_cast<uint32_t>(appId)) != Settings::onlineFixExcludeApps.end();
+                const bool forcedMask =
+                    std::find(Settings::onlineFixMaskApps.begin(), Settings::onlineFixMaskApps.end(),
+                              static_cast<uint32_t>(appId)) != Settings::onlineFixMaskApps.end();
+
+                bool steamStubAuto = !foreignMask && !excludedApp && SteamStubAuto::ShouldActivate(appId, hasDepot, owned,
                                                                    hasFlag, detectedSteamStub);
                 bool missingSteamStubTicket =
                     autoSteamStubCandidate
                     && ticketPreflight.ticketSource == Ticket::TicketPreflightSource::Missing;
-                bool routeThrough480 = hasDepot && hasFlag;
-                const char* routeReason = hasFlag ? "manual-flag" :
-                                          (steamStubAuto ? "steamstub-auto" :
-                                           (missingSteamStubTicket ? "steamstub-ticket-missing" : "none"));
+                bool routeThrough480 = hasDepot && (hasFlag || forcedMask) && !foreignMask && !excludedApp;
+                const char* routeReason = excludedApp ? "excluded-app" :
+                                          foreignMask ? "foreign-mask-on-disk" :
+                                          (hasFlag ? "manual-flag" :
+                                           (forcedMask ? "mask-apps" :
+                                            (steamStubAuto ? "steamstub-auto" :
+                                             (missingSteamStubTicket ? "steamstub-ticket-missing" : "none"))));
                 auto routeMode = hasFlag ? SteamCapture::OnlineFixRouteMode::ManualFlag
                                           : SteamCapture::OnlineFixRouteMode::None;
+                HookStatus::SetOnlineFixRoute(routeReason);
 
                 if (routeThrough480) {
                     SetOnlineFixRoute(appId, routeMode);
@@ -577,6 +634,7 @@ namespace SteamCapture {
         LM_TX_BEGIN();
         LM_INSTALL(GetAppIDForCurrentPipe);
         LM_INSTALL(MarkLicenseAsChanged);
+        LM_INSTALL(ProcessPendingLicenseUpdates);
         LM_INSTALL(GetPackageInfo);
         LM_INSTALL(BuildSpawnEnvBlock);
         LM_TX_COMMIT();
@@ -599,6 +657,7 @@ namespace SteamCapture {
         LM_TX_BEGIN();
         LM_REMOVE(GetAppIDForCurrentPipe);
         LM_REMOVE(MarkLicenseAsChanged);
+        LM_REMOVE(ProcessPendingLicenseUpdates);
         LM_REMOVE(GetPackageInfo);
         LM_REMOVE(BuildSpawnEnvBlock);
         LM_TX_COMMIT();
@@ -614,6 +673,11 @@ namespace SteamCapture {
         g_pCPackageInfo = nullptr;
         g_startupInjectionDone.store(false);
         g_startupRetryThreadStarted.store(false);
+        g_luaLoadComplete.store(false);
+        g_licenseRefreshPending.store(false);
+        g_startupWorkPending.store(false);
+        g_startupRefreshPending.store(false);
+        g_steamMainThreadId.store(0);
     }
 
     AppId_t GetAppIDForCurrentPipe() {
@@ -718,7 +782,70 @@ namespace SteamCapture {
     }
 
     void TryStartupPackageInjection(const char* reason) {
-        TryStartupInjection(reason);
+        if (g_startupInjectionDone.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard<std::mutex> lock(g_licenseQueueMutex);
+            g_startupWorkReason = reason ? reason : "startup";
+        }
+        g_startupWorkPending.store(true, std::memory_order_release);
+        const uint32 mainTid = g_steamMainThreadId.load(std::memory_order_acquire);
+        if (mainTid != 0 && GetCurrentThreadId() == mainTid)
+            DrainMainThreadWork("startup-request");
+    }
+
+    void RequestLicenseRefresh(const char* reason) {
+        {
+            std::lock_guard<std::mutex> lock(g_licenseQueueMutex);
+            g_licenseRefreshReason = reason ? reason : "reload";
+        }
+        g_licenseRefreshPending.store(true, std::memory_order_release);
+        const uint32 mainTid = g_steamMainThreadId.load(std::memory_order_acquire);
+        if (mainTid != 0 && GetCurrentThreadId() == mainTid)
+            DrainMainThreadWork("license-request");
+    }
+
+    void MarkLuaLoaded() { g_luaLoadComplete.store(true, std::memory_order_release); }
+    bool IsLuaLoaded() { return g_luaLoadComplete.load(std::memory_order_acquire); }
+
+    void DrainMainThreadWork(const char* hook) {
+        if (t_mainThreadDrainDepth > 0) return;
+        const uint32 tid = GetCurrentThreadId();
+        uint32 expected = 0;
+        g_steamMainThreadId.compare_exchange_strong(expected, tid,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire);
+        if (g_steamMainThreadId.load(std::memory_order_acquire) != tid) return;
+
+        t_mainThreadDrainDepth = 1;
+        bool runStartupRefresh = g_startupRefreshPending.exchange(false, std::memory_order_acq_rel);
+        for (;;) {
+            const bool doStartup = g_startupWorkPending.exchange(false, std::memory_order_acq_rel);
+            const bool doLicense = g_licenseRefreshPending.exchange(false, std::memory_order_acq_rel);
+            if (!doStartup && !doLicense) break;
+            if (doStartup) {
+                std::string reason;
+                {
+                    std::lock_guard<std::mutex> lock(g_licenseQueueMutex);
+                    reason = g_startupWorkReason;
+                }
+                LOG_PACKAGE_DEBUG("MainThreadDrain({}): startup injection ({})", hook ? hook : "hook", reason);
+                TryStartupInjection(reason.c_str());
+            }
+            if (doLicense) {
+                std::string reason;
+                {
+                    std::lock_guard<std::mutex> lock(g_licenseQueueMutex);
+                    reason = g_licenseRefreshReason;
+                }
+                LOG_PACKAGE_DEBUG("MainThreadDrain({}): license refresh ({})", hook ? hook : "hook", reason);
+                NotifyLicenseChanged();
+            }
+        }
+        runStartupRefresh = runStartupRefresh ||
+                            g_startupRefreshPending.exchange(false, std::memory_order_acq_rel);
+        if (runStartupRefresh && !RefreshLicensesOnSteamThread("startup-injection"))
+            g_startupRefreshPending.store(true, std::memory_order_release);
+        t_mainThreadDrainDepth = 0;
     }
 
     static std::atomic_bool g_networkingSocketsActive{false};
@@ -773,8 +900,7 @@ namespace SteamCapture {
         // ── Phase 1b: reconcile the package vector with the Lua set ──
         std::vector<AppId_t> additions = LuaLoader::TakePendingAdditions();
         if (!additions.empty()) {
-            // Aether parity (LicenseManager::NotifyLicenseChanged): reconcile
-            // against the COMPLETE current Lua set, not only the delta.
+            // Reconcile against the COMPLETE current Lua set, not only the delta.
             // Editors and AV rescanning fire repeated and partial filesystem
             // events, so a pure delta can leave package 0 short or double-
             // append. InjectIntoPackage0 -> EnsurePackageContains is idempotent:
@@ -797,13 +923,8 @@ namespace SteamCapture {
         // re-reads package 0, so the vector mutation stays invisible. Each
         // precondition is reported separately: the old combined guard
         // collapsed three distinct failures into one message.
-        bool refreshedLicense = false;
-        if (g_pCUser && oMarkLicenseAsChanged && oProcessPendingLicenseUpdates) {
-            oMarkLicenseAsChanged(g_pCUser, 0, true);
-            oProcessPendingLicenseUpdates(g_pCUser);
-            HookStatus::SetPackageState(false, false, false, true);
-            refreshedLicense = true;
-        } else {
+        bool refreshedLicense = RefreshLicensesOnSteamThread("hot-reload");
+        if (!refreshedLicense) {
             if (!g_pCUser) {
                 HookStatus::SetStartupRefreshState("hot-reload-missing-pcuser");
                 LOG_PACKAGE_WARN("NotifyLicenseChanged: g_pCUser not captured "

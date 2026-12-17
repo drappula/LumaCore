@@ -164,8 +164,7 @@ DWORD WINAPI XInputOrdinal108(DWORD a1, void* a2, void* a3, void* a4, void* a5)
 } // extern "C"
 
 // ─── LumaCore Injection ──────────────────────────────────────────────────────
-// Bootstrap rules, ported from Aether's dwmapi -> xinput1_4 switch
-// (michelegoku3/Aether commit 14a6359): 
+// Bootstrap rules for the dwmapi -> xinput1_4 switch:
 //   * xinput1_4.dll is the only bootstrap Steam still loads from its own
 //     directory after the beta changes; treat it as the primary gate.
 //   * NEVER LoadLibrary inside DllMain: the loader lock is held during

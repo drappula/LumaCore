@@ -46,23 +46,6 @@ namespace PatternFetcher {
         constexpr std::size_t kMaxBodyBytes = 1u << 20;   // 1 MiB cap before parse
         constexpr DWORD       kHttpTimeoutMs = 10'000;     // 10-second WinHTTP timeout
 
-        constexpr const char* kPrimaryHost = "raw.githubusercontent.com";
-        constexpr const char* kCdnHost     = "cdn.jsdelivr.net";
-        constexpr const char* kPrimaryPathPrefix = "/michelegoku3/MigoReleases/pattern/";
-        constexpr const char* kCdnPathPrefix     = "/gh/michelegoku3/MigoReleases@pattern/";
-
-        // gitflic mirror lives at midrags/steam-auto-pt on the pattern branch.
-        // Per-file raw fetches are gated behind login on gitflic, so we go
-        // through the public blob-info JSON API instead. The reply carries
-        // the file body in a "blobLines" array — each line is one element
-        // with a "body" field. Stitch them with '\n' to rebuild the TOML.
-        // Tested URL form: /api/project/<owner>/<repo>/blob?file=<path>&branch=<branch>
-        // The response is JSON with a top-level "blobLines": [{"body": ...}, ...].
-        // No auth needed for public projects, ddos-guard cookies handled
-        // automatically by WinHTTP because we don't keep a session.
-        constexpr const char* kGitflicHost = "gitflic.ru";
-        constexpr const char* kGitflicApiPrefix = "/api/project/midrags/steam-auto-pt/blob?branch=pattern&file=";
-
         // entries[subdir][name] -> Entry. The subdir key is a stable string view
         // into a small pool of "steamclient" / "steamui" literals, so we can
         // key the outer map by std::string without allocating per lookup.
@@ -381,6 +364,26 @@ namespace PatternFetcher {
             return sawByte;
         }
 
+        // LuaTools emits single-character wildcards ("24 ? 56") while older
+        // feeds and the scanner use "??". Normalize to the two-character form
+        // so one parser accepts both.
+        std::string NormalizeSig(std::string_view s) {
+            std::string out;
+            out.reserve(s.size() + 8);
+            std::size_t i = 0;
+            while (i < s.size()) {
+                while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == ',')) ++i;
+                if (i >= s.size()) break;
+                std::size_t start = i;
+                while (i < s.size() && s[i] != ' ' && s[i] != '\t' && s[i] != ',') ++i;
+                std::string_view tok = s.substr(start, i - start);
+                if (!out.empty()) out.push_back(' ');
+                if (tok == "?") out += "??";
+                else            out.append(tok);
+            }
+            return out;
+        }
+
         // Parse a TOML body into name->Entry. Empty result means parse-fail.
         bool ParseToml(std::string_view body, EntryMap& out, std::string& err) {
             out.clear();
@@ -401,11 +404,12 @@ namespace PatternFetcher {
                         err = "rva parse failed for " + *nameNode;
                         return false;
                     }
-                    if (!ValidateSig(*sigNode)) {
+                    std::string sig = NormalizeSig(*sigNode);
+                    if (!ValidateSig(sig)) {
                         err = "sig parse failed for " + *nameNode;
                         return false;
                     }
-                    e.sig = *sigNode;
+                    e.sig = std::move(sig);
                     out.emplace(*nameNode, std::move(e));
                 }
             } catch (const toml::parse_error& e) {
@@ -424,12 +428,7 @@ namespace PatternFetcher {
         // ── cache layout ────────────────────────────────────────────────────
 
         std::filesystem::path CacheDir() {
-            // SteamInstallPath is the Steam root (folder containing steam.exe).
-            // Per requirement 2.3 the cache is flat: <Steam>\lumacore\pattern\
-            // <sha>.toml. The SHA is unique per module on disk so the steamui
-            // and steamclient toml never collide on the same Steam build.
-            std::filesystem::path root = SteamInstallPath;
-            return root / "lumacore" / "pattern";
+            return PatternSources::CacheRoot(std::filesystem::path(SteamInstallPath));
         }
 
         std::filesystem::path CachePath(const std::string& sha) {
@@ -515,106 +514,41 @@ namespace PatternFetcher {
             return ParseToml(body, out, err);
         }
 
-        // ── URL helpers ─────────────────────────────────────────────────────
+        // ── TOML serialization for merged tables ────────────────────────────
 
-        std::string BuildPrimaryUrl(const char* subdir, const std::string& sha) {
-            std::string out = "https://";
-            out += kPrimaryHost;
-            out += kPrimaryPathPrefix;
-            out += subdir;
-            out += '/';
-            out += sha;
-            out += ".toml";
-            return out;
+        // Same FNV-1a 32-bit the pattern schema uses for its section keys.
+        std::uint32_t Fnv1a32(std::string_view s) {
+            std::uint32_t h = 0x811c9dc5u;
+            for (unsigned char c : s) {
+                h ^= c;
+                h *= 0x01000193u;
+            }
+            return h;
         }
 
-        std::string BuildCdnUrl(const char* subdir, const std::string& sha) {
-            std::string out = "https://";
-            out += kCdnHost;
-            out += kCdnPathPrefix;
-            out += subdir;
-            out += '/';
-            out += sha;
-            out += ".toml";
-            return out;
-        }
-
-        std::string BuildGitflicUrl(const char* subdir, const std::string& sha) {
-            // gitflic wants the file path URL-encoded but their API tolerates
-            // the bare slash — kept literal because every other character in
-            // the file path is hex (lower a-f, 0-9). Saves a percent-encoder.
-            std::string out = "https://";
-            out += kGitflicHost;
-            out += kGitflicApiPrefix;
-            out += subdir;
-            out += '/';
-            out += sha;
-            out += ".toml";
-            return out;
-        }
-
-        // Glue the gitflic blobLines JSON back into the original file body.
-        // The shape is a top-level JSON object with a "blobLines" array,
-        // each element an object with a "body" string. Concatenate body
-        // values with '\n' to reconstruct what the raw file looked like.
-        // No real JSON parser; the response is simple enough that a manual
-        // walk is faster and avoids dragging another dep into LumaCore.
-        // Returns empty string on any structural surprise so the caller
-        // demotes the gitflic leg without leaking malformed text into
-        // ParseToml.
-        std::string StitchGitflicBlobLines(std::string_view body) {
-            constexpr std::string_view kKey = "\"blobLines\"";
-            size_t k = body.find(kKey);
-            if (k == std::string_view::npos) return {};
-            size_t arrStart = body.find('[', k);
-            if (arrStart == std::string_view::npos) return {};
-            // walk array elements, pulling each object's "body" value
+        // Rebuild a TOML body from a merged entry map. Used when supplemental
+        // sources contributed names the primary table lacks; the serialized
+        // union goes to the cache so later launches do not refetch.
+        std::string SerializeToml(const EntryMap& map) {
             std::string out;
-            out.reserve(body.size() / 2);
-            size_t pos = arrStart + 1;
-            const std::string_view bodyKey = "\"body\"";
-            while (pos < body.size()) {
-                size_t bk = body.find(bodyKey, pos);
-                if (bk == std::string_view::npos) break;
-                // find the closing ] of the array; if bk is past it, stop
-                size_t arrEnd = body.find(']', pos);
-                if (arrEnd != std::string_view::npos && bk > arrEnd) break;
-                size_t colon = body.find(':', bk + bodyKey.size());
-                if (colon == std::string_view::npos) break;
-                size_t q1 = body.find('"', colon);
-                if (q1 == std::string_view::npos) break;
-                // walk through the JSON-encoded string, honouring \" escapes
-                std::string line;
-                line.reserve(64);
-                bool escaped = false;
-                size_t p = q1 + 1;
-                for (; p < body.size(); ++p) {
-                    char c = body[p];
-                    if (escaped) {
-                        switch (c) {
-                            case 'n': line.push_back('\n'); break;
-                            case 't': line.push_back('\t'); break;
-                            case 'r': line.push_back('\r'); break;
-                            case '"': line.push_back('"');  break;
-                            case '\\': line.push_back('\\'); break;
-                            case '/': line.push_back('/');  break;
-                            default:  line.push_back(c);    break;
-                        }
-                        escaped = false;
-                        continue;
-                    }
-                    if (c == '\\') { escaped = true; continue; }
-                    if (c == '"') break;
-                    line.push_back(c);
-                }
-                if (p >= body.size()) break;
-                if (!out.empty()) out.push_back('\n');
-                out.append(line);
-                pos = p + 1;
-                if (out.size() > kMaxBodyBytes) break;
+            out.reserve(map.size() * 160 + 64);
+            char line[64];
+            for (const auto& [name, e] : map) {
+                std::snprintf(line, sizeof(line), "[0x%08X]\n", Fnv1a32(name));
+                out += line;
+                out += "name = \"";
+                out += name;
+                out += "\"\n";
+                std::snprintf(line, sizeof(line), "rva = \"0x%X\"\n", e.rva);
+                out += line;
+                out += "sig = \"";
+                out += e.sig;
+                out += "\"\n\n";
             }
             return out;
         }
+
+        // ── URL helpers ─────────────────────────────────────────────────────
 
         // Substitute {subdir} and {sha} placeholders in a user-mirror template.
         std::string ApplyMirrorTemplate(std::string_view tmpl,
@@ -679,15 +613,7 @@ namespace PatternFetcher {
     // ── public surface ──────────────────────────────────────────────────────
 
     const char* SourceToStr(Source s) {
-        switch (s) {
-            case Source::None:       return "none";
-            case Source::UserMirror: return "user-mirror";
-            case Source::Github:     return "github";
-            case Source::Cdn:        return "cdn";
-            case Source::Gitflic:    return "gitflic";
-            case Source::Cache:      return "cache";
-        }
-        return "?";
+        return PatternSources::Name(s);
     }
 
     std::optional<Entry> Lookup(const char* subdir, const char* funcName) {
@@ -870,7 +796,7 @@ namespace PatternFetcher {
             return true;
         }
 
-        // Network fetch chain: user-mirror (optional) -> github primary -> cdn.
+        // Network fetch chain: user-mirror (optional) -> LuaTools -> GitHub -> CDN.
         // Returns the first body that fetched, parsed, AND signature-verified
         // cleanly. The caller owns the cache write so we can keep the parse
         // result and the body close together. fetchedBody is the raw TOML
@@ -889,7 +815,7 @@ namespace PatternFetcher {
                 HttpResult h = HttpGet(url);
                 if (h.status == 200 && !h.bodyTooLarge && !h.netError && !h.body.empty()) {
                     if (!VerifyLegBody("user-mirror", subdir, url, h.body)) {
-                        // sig rejected; fall through to github primary
+                        // sig rejected; fall through to the built-in mirrors
                     } else {
                         std::string perr;
                         EntryMap parsed;
@@ -900,109 +826,81 @@ namespace PatternFetcher {
                             return true;
                         }
                         LOG_MISC_DEBUG("PatternFetcher: user-mirror parse failed for {} ({}); "
-                                       "falling through to github primary", subdir, perr);
+                                       "falling through to LuaTools", subdir, perr);
                     }
                 } else if (h.bodyTooLarge) {
                     LOG_MISC_DEBUG("PatternFetcher: user-mirror body >1MiB for {}; "
-                                   "falling through to github primary", subdir);
+                                    "falling through to LuaTools", subdir);
                 } else {
                     LOG_MISC_DEBUG("PatternFetcher: user-mirror failed for {} (status={} "
-                                   "neterr={} note='{}'); falling through to github primary",
+                                    "neterr={} note='{}'); falling through to LuaTools",
                                    subdir, h.status, h.netError ? 1 : 0, h.note);
                 }
             }
 
-            // ── Step 1: GitHub primary leg (with 404 short-circuit) ──────────
-            bool primary404 = false;
-            {
-                std::string url = BuildPrimaryUrl(subdir, sha);
+            // Independent mirrors can publish at different times, so even a
+            // definitive 404 on one must allow the remaining mirrors a turn.
+            // The first accepted table supplies the source label and wins any
+            // name collision; later tables only fill names it lacks.
+            bool         anyAccepted = false;
+            bool         merged      = false;
+            std::string  primaryBody;
+            std::size_t  primaryCount = 0;
+
+            auto tryMirror = [&](const PatternSources::Mirror& mirror) {
+                const char* label = SourceToStr(mirror.source);
+                std::string url = PatternSources::Url(mirror, "pattern", subdir, sha);
                 HttpResult h = HttpGet(url);
-                if (h.status == 200 && !h.bodyTooLarge && !h.netError && !h.body.empty()) {
-                    if (!VerifyLegBody("github", subdir, url, h.body)) {
-                        // sig rejected; fall through to cdn
-                    } else {
-                        std::string perr;
-                        EntryMap parsed;
-                        if (ParseToml(h.body, parsed, perr)) {
-                            fetchedBody = std::move(h.body);
-                            map         = std::move(parsed);
-                            sourceOut   = Source::Github;
-                            return true;
-                        }
-                        LOG_MISC_DEBUG("PatternFetcher: github primary parse failed for {} ({})",
-                                       subdir, perr);
-                    }
-                } else if (h.status == 404) {
-                    primary404 = true;
+                if (h.status != 200 || h.bodyTooLarge || h.netError || h.body.empty()) {
+                    LOG_MISC_DEBUG("PatternFetcher: {} failed for {} (status={} neterr={} note='{}')",
+                                   label, subdir, h.status, h.netError ? 1 : 0, h.note);
+                    return;
                 }
+                if (!VerifyLegBody(label, subdir, url, h.body)) return;
+
+                std::string perr;
+                EntryMap parsed;
+                if (!ParseToml(h.body, parsed, perr)) {
+                    LOG_MISC_DEBUG("PatternFetcher: {} parse failed for {} ({})", label, subdir, perr);
+                    return;
+                }
+                if (!anyAccepted) {
+                    anyAccepted  = true;
+                    sourceOut    = mirror.source;
+                    primaryBody  = std::move(h.body);
+                    primaryCount = parsed.size();
+                    map          = std::move(parsed);
+                    LOG_MISC_DEBUG("PatternFetcher: {} accepted {} entries for {}",
+                                   label, static_cast<unsigned>(primaryCount), subdir);
+                    return;
+                }
+                std::size_t added = 0;
+                for (auto& [name, entry] : parsed) {
+                    if (map.emplace(name, std::move(entry)).second) ++added;
+                }
+                if (added) {
+                    merged = true;
+                    LOG_MISC_DEBUG("PatternFetcher: {} contributed {} extra entries for {}",
+                                   label, static_cast<unsigned>(added), subdir);
+                }
+            };
+
+            for (const auto& mirror : PatternSources::kMirrors) tryMirror(mirror);
+            for (const auto& mirror : PatternSources::kSupplementMirrors) tryMirror(mirror);
+
+            if (!anyAccepted) {
+                errOut = "all network legs failed";
+                return false;
             }
 
-            // ── Step 2: jsDelivr CDN (skipped on primary 404) ────────────────
-            if (!primary404) {
-                std::string url = BuildCdnUrl(subdir, sha);
-                HttpResult h = HttpGet(url);
-                if (h.status == 200 && !h.bodyTooLarge && !h.netError && !h.body.empty()) {
-                    if (!VerifyLegBody("cdn", subdir, url, h.body)) {
-                        // sig rejected; fall through to gitflic
-                    } else {
-                        std::string perr;
-                        EntryMap parsed;
-                        if (ParseToml(h.body, parsed, perr)) {
-                            fetchedBody = std::move(h.body);
-                            map         = std::move(parsed);
-                            sourceOut   = Source::Cdn;
-                            return true;
-                        }
-                        LOG_MISC_DEBUG("PatternFetcher: cdn parse failed for {} ({})",
-                                       subdir, perr);
-                    }
-                }
+            // Cache the merged union so a later launch resolves every name
+            // without repeating the supplemental fetches.
+            if (merged || map.size() != primaryCount) {
+                fetchedBody = SerializeToml(map);
+            } else {
+                fetchedBody = std::move(primaryBody);
             }
-
-            // ── Step 3: gitflic.ru fallback for blocked regions ──────────────
-            // Hits the public blob-info JSON API and stitches blobLines back
-            // into a TOML body before parsing. Skipped when github primary
-            // returned 404 (means the file genuinely doesn't exist yet, not
-            // a network issue) and when the user explicitly disables it.
-            if (!primary404 && Settings::patternGitflicEnabled) {
-                std::string url = BuildGitflicUrl(subdir, sha);
-                HttpResult h = HttpGet(url);
-                if (h.status == 200 && !h.bodyTooLarge && !h.netError && !h.body.empty()) {
-                    std::string stitched = StitchGitflicBlobLines(h.body);
-                    if (stitched.empty()) {
-                        LOG_MISC_DEBUG("PatternFetcher: gitflic stitch failed for {} "
-                                       "(body shape changed?)", subdir);
-                    } else {
-                        // gitflic publishes blobLines around the same body
-                        // the maintainer signed, so the .sig sits next to
-                        // the canonical TOML on github. Reuse the github
-                        // primary URL for the .sig fetch so the gitflic
-                        // mirror does not need its own sig endpoint.
-                        std::string sigPeerUrl = BuildPrimaryUrl(subdir, sha);
-                        if (!VerifyLegBody("gitflic", subdir, sigPeerUrl, stitched)) {
-                            // sig rejected; bail out of the network chain
-                        } else {
-                            std::string perr;
-                            EntryMap parsed;
-                            if (ParseToml(stitched, parsed, perr)) {
-                                fetchedBody = std::move(stitched);
-                                map         = std::move(parsed);
-                                sourceOut   = Source::Gitflic;
-                                return true;
-                            }
-                            LOG_MISC_DEBUG("PatternFetcher: gitflic parse failed for {} ({})",
-                                           subdir, perr);
-                        }
-                    }
-                } else {
-                    LOG_MISC_DEBUG("PatternFetcher: gitflic failed for {} (status={} "
-                                   "neterr={} note='{}')",
-                                   subdir, h.status, h.netError ? 1 : 0, h.note);
-                }
-            }
-
-            errOut = "all network legs failed";
-            return false;
+            return true;
         }
     } // anonymous namespace
 
@@ -1032,7 +930,7 @@ namespace PatternFetcher {
         }
 
         // ── Cache-first per requirement 2.4 ────────────────────────────────
-        // If <Steam>\lumacore\pattern\<sha>.toml exists at startup and parses,
+        // If <Steam>\lumacore\pattern\luatools\<sha>.toml exists and parses,
         // skip the network entirely. ReadCache already treats an open failure
         // on a present file as a parse miss so requirement 2.5 can fall
         // through to the network path below.
@@ -1101,6 +999,31 @@ namespace PatternFetcher {
                        subdir, r.sha, SourceToStr(src),
                        static_cast<unsigned>(r.entries.size()));
         return r;
+    }
+
+    bool RefreshIfMissing(HMODULE module, const char* subdir, const char* required) {
+        if (Lookup(subdir, required)) return true;
+        static std::mutex refreshMutex;
+        static std::unordered_map<std::string, bool> attempted;
+        std::lock_guard lock(refreshMutex);
+        auto result = Get(module);
+        const auto key = result.sha + ":" + required;
+        if (result.sha.empty() || attempted.contains(key)) return false;
+        attempted[key] = true;
+        EntryMap map;
+        std::string body, error;
+        Source source = Source::None;
+        if (!FetchFromNetwork(subdir, result.sha, body, map, source, error)) return false;
+        bool found = map.contains(required);
+        for (const auto& entry : result.entries)
+            map.try_emplace(entry.name, Entry{static_cast<uint32_t>(entry.rva), entry.sig});
+        WriteCacheAtomic(result.sha, SerializeToml(map));
+        result.entries = ToPublicEntries(map);
+        result.ok = true; result.source = SourceToStr(source); result.networkResult = "missing-entry-refresh";
+        InstallEntries(subdir, std::move(map));
+        StoreResult(module, result);
+        HookStatus::RecordPatternStatus(subdir, result.source, false, result.networkResult, found ? "" : "required-entry-missing");
+        return found;
     }
 
     PatternResult LoadForSteamUiDeferred() {

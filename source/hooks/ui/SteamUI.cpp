@@ -4,6 +4,8 @@
 // See <https://www.gnu.org/licenses/> for the full license text.
 
 #include "hooks/ui/SteamUI.h"
+#include "hooks/ui/AppOverviewPolicy.h"
+#include "hooks/ui/RemoveGame.h"
 #include "core/Orchestrator.h"
 #include "hooks/capture/RuntimeCapture.h"
 #include "hooks/Macros.h"
@@ -18,7 +20,9 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -59,6 +63,8 @@ namespace {
     std::vector<AppId_t> g_pendingRemovals;
     std::vector<AppId_t> g_pendingTouches;
     std::unordered_set<AppId_t> g_removedAppIds;
+    std::unordered_set<AppId_t> g_explicitRemovals;
+    std::unordered_set<AppId_t> g_restoreTouches;
 
     // CSteamUIAppController offsets (see its Validate() method):
     //   +0xAB8 from top-manager -> CSteamUIAppController*
@@ -71,9 +77,16 @@ namespace {
     constexpr size_t kArgsSize                   = 64;
     constexpr size_t kSubscriberInvokeVtableSlot = 4;
 
-    // Cleared so BuildCompleteAppOverviewChange's filter (BIsOwned via
-    // vtable[22]) also excludes the app on the next full snapshot.
-    constexpr size_t kCSteamAppOwnedFlagOffset   = 28;
+    // ── AppOverview ownership repair ───────────────────────────
+    // See hooks/ui/AppOverviewPolicy.h for why this write exists, why it is
+    // gated, and what it is allowed to touch. The state below is only the
+    // evidence that the compiled offsets are live, plus the counters the log
+    // lines quote.
+    std::mutex g_overviewMutex;
+    SteamUI::policy::ProbeState g_overviewProbe;
+    std::atomic<bool>     g_overviewLatched{false};
+    std::atomic<uint32_t> g_overviewStamps{0};
+    std::atomic<uint32_t> g_overviewRejects{0};
 
     // TOML lookup-key candidates for AddProtobufAsBinary. The .xref field
     // carries the historical string-xref anchor that used to identify the
@@ -83,10 +96,9 @@ namespace {
         { "AddProtobufAsBinary", "CJSMethodArgs::AddProtobufAsBinary" },
     };
 
-    // Basename match for LoadModuleWithPath, ported from Aether's
-    // h_LoadModuleWithPath. Steam has been seen passing both the bare
-    // "steamclient64.dll" and a fully qualified install path; an exact strcmp
-    // over the whole string silently misses the latter, and then the
+    // Basename match for LoadModuleWithPath: Steam has been seen passing both
+    // the bare "steamclient64.dll" and a fully qualified install path; an exact
+    // strcmp over the whole string silently misses the latter, and then the
     // diagnostic block below never records anything at all.
     bool IsSteamClientModule(const char* path) {
         if (!path || !*path) return false;
@@ -195,12 +207,112 @@ namespace {
         return oMarkAppChange(pSource, appId, flags);
     }
 
-    // ▌ STEAMUI ▌ FillInAppOverview: unchanged apart from removal of the
-    // corrupting int64 write (offset 0x08 is StateFlags, not PurchasedTime,
-    // in LumaCore's CSteamApp layout). g_pAppChangeSource capture moved to
-    // the MarkAppChange hook above.
+    // ▌ STEAMUI ▌ AppOverview ownership repair
+    //
+    // SteamUI builds one CSteamApp per library root, copies OwnershipFlags into
+    // the CAppOverview it ships to the webhelper, and the React tree renders
+    // the card's action button from that copy. Recent betas recompute the flag
+    // on every fill and land on "not owned" for an app LumaCore only makes
+    // licensed at the steamclient layer, so the button reads PURCHASE on an
+    // installed, launchable game.
+    //
+    // The repair is one bit, set where Steam itself sets it: on the object,
+    // before the client copies it into the overview. Every other flag is left
+    // exactly as the client wrote it, so a licence Steam granted survives.
+    // hooks/ui/AppOverviewPolicy.h owns the decision and the layout proof.
+    void StampOverviewOwnership(CSteamApp* pApp) {
+        if (!pApp) return;
+
+        const auto verdict = SteamUI::policy::InspectAppOverview(pApp);
+        if (verdict == SteamUI::policy::OverviewVerdict::Ok) {
+            bool latchedNow = false;
+            {
+                std::lock_guard<std::mutex> lock(g_overviewMutex);
+                latchedNow = SteamUI::policy::RecordProbeSample(g_overviewProbe, *pApp);
+            }
+            if (latchedNow) {
+                g_overviewLatched.store(true, std::memory_order_release);
+                LOG_STEAMUICH_INFO("AppOverview layout confirmed by two distinct apps");
+            }
+        } else {
+            const uint32_t rejects = g_overviewRejects.fetch_add(1, std::memory_order_relaxed) + 1;
+            // The first one, then every five thousand: a layout fault repeats on
+            // every card of every snapshot, so a per-card line would bury the
+            // log, but one line at startup is too easy to lose after a restart.
+            // The raw values are in the line so the offset can be re-derived
+            // from a log instead of a debugger.
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true, std::memory_order_relaxed) || rejects % 5000 == 0) {
+                LOG_STEAMUICH_WARN("AppOverview rejected: {} (appId={}, gameId=0x{:X}, flags=0x{:X}, state=0x{:X}, {} rejects); owned bit not written",
+                                   SteamUI::policy::OverviewVerdictText(verdict),
+                                   pApp->AppId,
+                                   pApp->GameId,
+                                   static_cast<uint32_t>(pApp->OwnershipFlags),
+                                   static_cast<uint32_t>(pApp->AppStateFlags),
+                                   rejects);
+            }
+        }
+
+        SteamUI::policy::WriteInputs inputs;
+        // Both of these read the atomic policy snapshot, never the mutable sets
+        // behind it, so the fill path is safe to run on SteamUI's thread while
+        // a Lua reload rewrites those sets on another.
+        inputs.managed        = LuaLoader::HasDepot(pApp->AppId);
+        inputs.steamProvided  = LuaLoader::IsSteamProvidedApp(pApp->AppId);
+        {
+            std::lock_guard<std::mutex> lock(g_removalMutex);
+            inputs.explicitRemoval = g_explicitRemovals.count(pApp->AppId) != 0;
+            if (inputs.managed) g_explicitRemovals.erase(pApp->AppId);
+        }
+        inputs.sampleOk       = verdict == SteamUI::policy::OverviewVerdict::Ok;
+        inputs.probeLatched   = g_overviewLatched.load(std::memory_order_acquire);
+        inputs.currentFlags   = static_cast<uint32_t>(pApp->OwnershipFlags);
+
+        const auto decision = SteamUI::policy::DecideOwnershipWrite(inputs);
+        if (decision.action == SteamUI::policy::OwnershipAction::Clear) {
+            const uint32_t before = static_cast<uint32_t>(pApp->OwnershipFlags);
+            const uint32_t after = SteamUI::policy::ApplyCleared(before);
+            pApp->OwnershipFlags = static_cast<EAppOwnershipFlags>(after);
+            {
+                std::lock_guard<std::mutex> lock(g_removalMutex);
+                g_explicitRemovals.erase(pApp->AppId);
+            }
+            LOG_STEAMUICH_INFO("AppOverview: cleared owned bit for removed appId={} (0x{:X} -> 0x{:X})",
+                               pApp->AppId, before, after);
+            return;
+        }
+        if (decision.action == SteamUI::policy::OwnershipAction::None &&
+            inputs.explicitRemoval && !inputs.managed && !inputs.steamProvided &&
+            decision.reason && std::strcmp(decision.reason, "already-clear") == 0) {
+            std::lock_guard<std::mutex> lock(g_removalMutex);
+            g_explicitRemovals.erase(pApp->AppId);
+        }
+        if (decision.action != SteamUI::policy::OwnershipAction::Stamp)
+            return;
+
+        const uint32_t before = static_cast<uint32_t>(pApp->OwnershipFlags);
+        const uint32_t after  = SteamUI::policy::ApplyOwned(before);
+        pApp->OwnershipFlags = static_cast<EAppOwnershipFlags>(after);
+
+        // The first few stamps and then a sample: enough to prove from a log
+        // that the write lands on the value Steam computed, without a line per
+        // card per frame.
+        const uint32_t stamps = g_overviewStamps.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (stamps <= 5 || stamps % 500 == 0) {
+            LOG_STEAMUICH_DEBUG("AppOverview: appId={} ownership 0x{:X} -> 0x{:X} ({} stamps)",
+                                pApp->AppId, before, after, stamps);
+        }
+    }
+
+    // ▌ STEAMUI ▌ FillInAppOverview: Steam's own "build this card" pass.
+    //
+    // The owned bit is repaired here rather than after the fact because this is
+    // the one moment the object Steam is about to copy into the CAppOverview is
+    // still in hand, so the card button, the library filter and the details
+    // page all read the same value. A write anywhere else would race the fill.
     LM_HOOK(FillInAppOverview, void*, void* pThis, void* pAppOverview, void* pApp)
     {
+        StampOverviewOwnership(static_cast<CSteamApp*>(pApp));
         return oFillInAppOverview(pThis, pAppOverview, pApp);
     }
 
@@ -241,6 +353,7 @@ namespace {
             }
         }
 
+        void* frameResult = oCSteamUIAppControllerRunFrame(pController);
         if (oMarkAppChange && g_pAppChangeSource)
         {
             std::vector<AppId_t> drainingRemovals;
@@ -263,19 +376,33 @@ namespace {
                     // that was just re-declared. IsOwned alone misses Lua apps:
                     // Bind_addappid erases them from OwnedAppIdSet by design.
                     if (LuaLoader::IsOwned(appId)
+                        || LuaLoader::IsSteamProvidedApp(appId)
                         || LuaLoader::IsLuaTrackedApp(appId))
                     {
                         LOG_STEAMUICH_DEBUG("RunFrame: appId {} is owned or still Lua-tracked, skipping removal", appId);
                         continue;
                     }
-                    if (CSteamApp* pApp = static_cast<CSteamApp*>(oGetAppByID(pController, appId, false)))
+                    bool explicitRemoval = false;
                     {
-                        pApp->OwnershipFlags = k_EAppOwnershipFlags_None;
-                        if (pApp->AppStateFlags == k_EAppStateUninstalled)
-                        {
-                            std::lock_guard<std::mutex> lock(g_removalMutex);
-                            g_removedAppIds.insert(appId);
+                        std::lock_guard<std::mutex> lock(g_removalMutex);
+                        explicitRemoval = g_explicitRemovals.count(appId) != 0;
+                    }
+                    CSteamApp* pApp = static_cast<CSteamApp*>(oGetAppByID(pController, appId, false));
+                    if (pApp && explicitRemoval) {
+                        if (SteamUI::policy::InspectAppOverview(pApp) == SteamUI::policy::OverviewVerdict::Ok) {
+                            const uint32_t before = static_cast<uint32_t>(pApp->OwnershipFlags);
+                            const uint32_t after = SteamUI::policy::ApplyCleared(before);
+                            if (before != after) {
+                                pApp->OwnershipFlags = static_cast<EAppOwnershipFlags>(after);
+                                LOG_STEAMUICH_INFO("RunFrame: cleared owned bit for explicitly removed appId={} (0x{:X} -> 0x{:X})",
+                                                   appId, before, after);
+                            }
                         }
+                    }
+                    if (explicitRemoval || (pApp && pApp->AppStateFlags == k_EAppStateUninstalled))
+                    {
+                        std::lock_guard<std::mutex> lock(g_removalMutex);
+                        g_removedAppIds.insert(appId);
                     }
                     oMarkAppChange(g_pAppChangeSource, appId, 2); // AppInfoOrConfig
                 }
@@ -289,15 +416,43 @@ namespace {
             }
             for (AppId_t appId : drainingTouches)
             {
+                bool restore = false;
                 {
                     std::lock_guard<std::mutex> lock(g_removalMutex);
+                    restore = g_restoreTouches.erase(appId) > 0;
                     g_removedAppIds.erase(appId);
                 }
+                if (restore && oGetAppByID) {
+                    if (CSteamApp* pApp = static_cast<CSteamApp*>(oGetAppByID(pController, appId, false))) {
+                        const auto verdict = SteamUI::policy::InspectAppOverview(pApp);
+                        if (verdict == SteamUI::policy::OverviewVerdict::Ok) {
+                            SteamUI::policy::WriteInputs inputs;
+                            inputs.managed = LuaLoader::HasDepot(appId);
+                            inputs.steamProvided = LuaLoader::IsSteamProvidedApp(appId);
+                            inputs.sampleOk = true;
+                            inputs.probeLatched = g_overviewLatched.load(std::memory_order_acquire);
+                            inputs.currentFlags = static_cast<uint32_t>(pApp->OwnershipFlags);
+                            if (SteamUI::policy::DecideOwnershipWrite(inputs).action
+                                == SteamUI::policy::OwnershipAction::Stamp) {
+                                const uint32_t before = static_cast<uint32_t>(pApp->OwnershipFlags);
+                                pApp->OwnershipFlags = static_cast<EAppOwnershipFlags>(
+                                    SteamUI::policy::ApplyOwned(before));
+                                LOG_STEAMUICH_INFO("RunFrame: restored owned bit for re-added appId={} (0x{:X} -> 0x{:X})",
+                                                   appId, before, static_cast<uint32_t>(pApp->OwnershipFlags));
+                            }
+                        }
+                    }
+                }
                 oMarkAppChange(g_pAppChangeSource, appId, 2); // AppInfoOrConfig
-                LOG_STEAMUICH_DEBUG("RunFrame: appId {} touched for live library refresh", appId);
+                LOG_STEAMUICH_DEBUG("RunFrame: appId {} touched for live library refresh (restore={})", appId, restore);
             }
         }
-        return oCSteamUIAppControllerRunFrame(pController);
+        // RemoveGame: watch Lua-added apps for a completed Steam uninstall
+        // (k_EAppStateUninstalled) and purge config/depotcache/registry
+        // leftovers so the game disappears from the library entirely.
+        RemoveGame::HandleRunFrame(pController);
+
+        return frameResult;
     }
 
 } // anonymous namespace
@@ -401,6 +556,11 @@ namespace SteamUI {
         }
 
         // ── Additional hooks ─────────────────────────────────────────────
+        // All four attach in ONE transaction. DetourAttach outside an open
+        // transaction fails with ERROR_INVALID_OPERATION and does nothing —
+        // which is exactly how these hooks (RunFrame included) were dead
+        // while HookStatus still counted them as installed.
+        LM_TX_BEGIN();
         {
             void* _p_ = ByteSearch(hSteamUI, "FillInAppOverview");
             if (_p_) {
@@ -458,6 +618,13 @@ namespace SteamUI {
                 HookStatus::RecordMissed("MarkAppChange");
             }
         }
+        // LM_TX_BEGIN/LM_TX_COMMIT are a pair (BEGIN opens the do-block,
+        // COMMIT closes it), so the four hooks above attach in ONE
+        // transaction. DetourAttach outside an open transaction fails with
+        // ERROR_INVALID_OPERATION and does nothing — which is exactly how
+        // these hooks (RunFrame included) were dead while HookStatus still
+        // counted them as installed.
+        LM_TX_COMMIT();
         {
             void* _p_ = ByteSearch(hSteamUI, "RepeatedFieldUint32_Add");
             oRepeatedFieldUint32_Add = reinterpret_cast<RepeatedFieldUint32_Add_t>(_p_);
@@ -477,6 +644,10 @@ namespace SteamUI {
                          reinterpret_cast<void*>(oGetTopManager));
         g_coreHookInstalled = true;
         HookStatus::SetSteamUiAttachState("installed", 0, false);
+
+        // "Remove this game" menu: publish the UI assets (script + live appid
+        // list). No Steam file is modified — see PublishUiAssets.
+        RemoveGame::PublishUiAssets();
     }
 
     void CoreUnhook() {
@@ -498,6 +669,18 @@ namespace SteamUI {
         oCSteamUIAppControllerRunFrame  = nullptr;
         oRepeatedFieldUint32_Add       = nullptr;
         g_coreHookInstalled = false;
+
+        // Clear watcher prev-state/purged sets; menu injection files stay
+        // (Steam updates rewrite index.html on their own).
+        RemoveGame::Reset();
+    }
+
+    std::uint32_t GetAppStateFlags(void* pController, AppId_t appId) {
+        if (!oGetAppByID || !pController) return k_EAppStateInvalid;
+        if (void* pApp = oGetAppByID(pController, appId, /*create=*/false)) {
+            return static_cast<CSteamApp*>(pApp)->AppStateFlags;
+        }
+        return k_EAppStateInvalid;
     }
 
     void RemoveAppOverview(AppId_t appId) {
@@ -524,8 +707,11 @@ namespace SteamUI {
         // this id. Sub-depots (e.g. HL1's 221-234) won't have one, so just
         // skip the flag-clear and still emit the removal so any stale
         // subscriber state for the id gets cleaned up.
-        if (void* pApp = oGetAppByID(pController, appId, /*create=*/false)) {
-            *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(pApp) + kCSteamAppOwnedFlagOffset) &= ~1u;
+        if (CSteamApp* pApp = static_cast<CSteamApp*>(oGetAppByID(pController, appId, /*create=*/false))) {
+            // One bit, through the same layout-checked field the repair writes,
+            // so both directions of this flag have a single source of truth.
+            pApp->OwnershipFlags = static_cast<EAppOwnershipFlags>(
+                SteamUI::policy::ApplyCleared(static_cast<uint32_t>(pApp->OwnershipFlags)));
         }
 
         if (!EmitRemovedAppId(pController, appId)) return;
@@ -547,10 +733,11 @@ namespace SteamUI {
             *removeIt = std::move(g_pendingRemovals.back());
             g_pendingRemovals.pop_back();
         }
-        g_removedAppIds.erase(appId);
+        const bool wasRemoved = g_removedAppIds.erase(appId) > 0 || g_explicitRemovals.erase(appId) > 0;
+        if (wasRemoved) g_restoreTouches.insert(appId);
         if (std::find(g_pendingTouches.begin(), g_pendingTouches.end(), appId) == g_pendingTouches.end())
             g_pendingTouches.push_back(appId);
-        LOG_STEAMUICH_DEBUG("QueueLibraryTouch: appId={} queued", appId);
+        LOG_STEAMUICH_DEBUG("QueueLibraryTouch: appId={} queued (restore={})", appId, wasRemoved);
     }
 
     void CancelLibraryRemoval(AppId_t appId) {
@@ -564,6 +751,22 @@ namespace SteamUI {
         } else {
             g_removedAppIds.erase(appId);
         }
+        g_explicitRemovals.erase(appId);
+        g_restoreTouches.erase(appId);
+    }
+
+    void MarkExplicitRemoval(AppId_t appId) {
+        if (appId == k_uAppIdInvalid) return;
+        std::lock_guard<std::mutex> lock(g_removalMutex);
+        g_explicitRemovals.insert(appId);
+        LOG_STEAMUICH_DEBUG("MarkExplicitRemoval: appId={} marked", appId);
+    }
+
+    void ClearExplicitRemoval(AppId_t appId) {
+        if (appId == k_uAppIdInvalid) return;
+        std::lock_guard<std::mutex> lock(g_removalMutex);
+        g_explicitRemovals.erase(appId);
+        LOG_STEAMUICH_DEBUG("ClearExplicitRemoval: appId={} unmarked", appId);
     }
 
 } // namespace SteamUI

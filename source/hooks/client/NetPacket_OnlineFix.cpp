@@ -6,8 +6,11 @@
 #include "hooks/client/NetPacket.h"
 #include "hooks/capture/SteamCapture.h"
 #include "config/LuaLoader.h"
+#include "config/Settings.h"
 #include "core/entry.h"
 #include "runtime/Logger.h"
+
+#include <algorithm>
 
 namespace NetPacket::Handlers::OnlineFix {
 
@@ -16,6 +19,20 @@ bool HandleSend(const uint8_t* pBody, uint32_t cbBody) {
     SteamCapture::OnlineFixRouteMode routeMode = SteamCapture::OnlineFixMode();
     if (routeMode == SteamCapture::OnlineFixRouteMode::None || storedReal == 0)
         return false;
+
+    // Presence override is optional. The wire identity stays 480 either way;
+    // this only decides whether friends see the real game name or "Spacewar".
+    bool wantPresence = Settings::onlineFixShowPresence;
+    if (wantPresence && !Settings::onlineFixPresenceApps.empty()) {
+        wantPresence = std::find(Settings::onlineFixPresenceApps.begin(),
+                                 Settings::onlineFixPresenceApps.end(),
+                                 static_cast<uint32_t>(storedReal)) != Settings::onlineFixPresenceApps.end();
+    }
+    if (!wantPresence) {
+        LOG_PKTRT_DEBUG("{{\"evt\":\"OnlineFix\",\"act\":\"send\",\"info\":\"presence-off\",\"appId\":{}}}",
+                        storedReal);
+        return false;
+    }
 
     CMsgClientGamesPlayed msg;
     if (!msg.ParseFromArray(pBody, cbBody)) {

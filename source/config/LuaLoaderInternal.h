@@ -23,12 +23,19 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <mutex>
 
 extern "C" {
     struct lua_State;
 }
 
 namespace LuaLoader::Internal {
+    extern std::recursive_mutex g_stateMutex;
+    void PublishManifestPolicy();
+    void RecordManifestPin(uint64_t depot, ManifestOverride pin);
+    void RecordAutoUpdate(AppId_t depot);
+    extern std::unordered_map<std::string, std::unordered_map<uint64_t, ManifestOverride>> g_fileManifestPins;
+    extern std::unordered_map<std::string, std::unordered_set<AppId_t>> g_fileAutoUpdate;
     // ── Global lua_State + storage ────────────────────────────────────────
     extern lua_State* g_lua_state;
 
@@ -93,6 +100,7 @@ namespace LuaLoader::Internal {
     int Bind_addtoken(lua_State* L);
     int Bind_pinApp(lua_State* L);
     int Bind_setManifestid(lua_State* L);
+    int Bind_pinInstalled(lua_State* L);
     int Bind_setAppticket(lua_State* L);
     int Bind_setEticket(lua_State* L);
     int Bind_setStat(lua_State* L);

@@ -24,9 +24,9 @@ The copy step is necessary because hooking the live `steamclient64.dll` while it
 
 ---
 
-## Pattern resolution (`hooks/PatternFetcher.cpp` + `utils/ByteScan.cpp`)
+## Pattern resolution (`source/patterns/PatternFetcher.cpp` + `ByteScan.cpp`)
 
-LumaCore locates Steam internal functions through a runtime pattern map.  At startup the fetcher hashes `steamclient64.dll` and `steamui.dll` (lowercase hex SHA-256), looks up a matching `<sha>.toml` for each, and stores the parsed entries in an in-memory map keyed by function name.  Each entry is a `name`, an `rva` relative to that DLL's image base, and a byte `sig` (hex with `??` wildcards) used to verify the bytes at that rva before any hook attaches.
+LumaCore locates Steam internal functions through a runtime pattern map. At startup the fetcher hashes `steamclient64.dll` and `steamui.dll` (lowercase hex SHA-256), looks up a matching `<sha>.toml` for each, and stores the parsed entries in an in-memory map keyed by function name. Each entry has a `name`, an `rva` relative to that DLL's image base, and a byte `sig` with `?` or `??` wildcards.
 
 ### Pattern file format
 
@@ -39,16 +39,26 @@ rva  = "0xD15DD0"
 sig  = "48 8B C4 55 48 8D 68 A1 48 81 EC C0 00 00 00 48 89 70 18"
 ```
 
-The schema matches the runtime pattern map format — TOML files dropped into `<Steam>\lumacore\pattern\` resolve without further conversion.
+LuaTools' steam-monitor feed uses this schema. Matching native TOMLs can be placed in `<Steam>\lumacore\pattern\luatools\` without conversion.
 
 ### Source priority
 
-For each DLL, the fetcher tries sources in this order:
+For each DLL, the fetcher first reads `<Steam>\lumacore\pattern\luatools\<sha>.toml`. A usable cache avoids network requests. On a cache miss it tries:
 
-1. **User mirror** (optional). If `[pattern_fetch] mirror` is set in `lumacore.toml`, the fetcher substitutes `{subdir}` (`steamclient` or `steamui`) and `{sha}` into the URL and treats it as the first try. Any failure (HTTP 4xx/5xx, network error, parse error) logs a debug line and falls through.
-2. **GitHub raw** — `raw.githubusercontent.com/KoriaPolis/Steam-Auto-PT/pattern/<subdir>/<sha>.toml`.
-3. **jsDelivr CDN** — `cdn.jsdelivr.net/gh/KoriaPolis/Steam-Auto-PT@pattern/<subdir>/<sha>.toml`. Used only on transport failure since GitHub raw and jsDelivr serve the same content; a 404 from either short-circuits to the cache step.
-4. **Local cache** — `<Steam>\lumacore\pattern\<sha>.toml`. Always written-through on a successful fetch and always read on a network miss.
+1. **User mirror** (optional): `[pattern_fetch] mirror`, substituting `{subdir}` (`steamclient` or `steamui`) and `{sha}`.
+2. **LuaTools**: `https://git.lua.tools/luatools/steam-monitor/raw/branch/pattern/<subdir>/<sha>.toml`.
+3. **GitHub mirror**: `https://raw.githubusercontent.com/madoiscool/steam-monitor/pattern/<subdir>/<sha>.toml`.
+4. **jsDelivr mirror**: `https://cdn.jsdelivr.net/gh/madoiscool/steam-monitor@pattern/<subdir>/<sha>.toml`.
+
+Each failed native fetch, parse, or signature check advances to the next source. A 404 does not short-circuit independent mirrors, which may publish at different times. Source URLs and cache namespace are shared in `source/patterns/PatternSources.h`.
+
+LuaTools also writes single-character sig wildcards (`24 ? 56`); the parser normalizes them to `??` before validation, so both feeds share one scanner.
+
+LuaTools publishes only the entries its own mod needs, which is fewer than LumaCore's hook set. After the authoritative table is accepted, the fetcher also reads the `michelegoku3/MigoReleases` tables for the same DLL hash and adds any names the first table lacks. The LuaTools entry wins on a name collision, and the merged union is written to the cache so later launches resolve every name without refetching.
+
+Both IPC loaders use the same built-in mirrors with **branch `ipc`, component `steamclient`**, not `pattern/steamclientipc`. Their compatible interface/method tables are cached in `<Steam>\lumacore\pattern\luatools\steamclientipc\<sha>.toml`.
+
+The source-specific directory prevents an older feed's cached table from suppressing the first LuaTools download. Older files under `lumacore\pattern` are not removed. `pattern_fetch.gitflic_enabled` is obsolete and logs a migration notice when present. The native `.sig` policy remains controlled by `require_signed`; LuaTools currently serves the tested native tables without sidecar signatures, so strict mode requires a compatible signed source.
 
 ### Cache and atomic writes
 
@@ -56,13 +66,13 @@ Cache writes go through `<sha>.toml.tmp` followed by `MoveFileExA(MOVEFILE_REPLA
 
 ### Fallback and graceful degradation
 
-The hook installer macros call `ByteSearch(module, "FunctionName")`, which consults the in-memory pattern map, verifies the bytes at `module_base + entry.rva` match the TOML's sig, and returns the address. Out-of-range rva values, sig mismatches, or missing names log a warning and `RecordMissed` into `status.json`; the hook is silently skipped and Steam runs that function unmodified. A missing TOML for one DLL never blocks hook installs in the other DLL, so a partial pattern set still produces a partially-functional LumaCore install instead of aborting.
+The hook installer macros call `ByteSearch(module, "FunctionName")`. It uses an in-range TOML RVA directly, or scans for the byte signature when the RVA is unavailable. The separate `PatternFetcher::Resolve` interface verifies signature bytes at the supplied RVA. Missing entries or unresolved addresses cause the installer to record a miss in `status.json` and skip that hook. A missing table for one DLL does not prevent loading the other DLL's table.
 
 There are no compiled-in `*Sigs[]` arrays anymore. The runtime pattern map is the single source of truth; the legacy `hooks/PatternDb.h` header is gone.
 
 ### Pattern refresh
 
-If Steam updates and LumaCore stops resolving hooks for the new client, downgrade Steam if possible and report the Steam update to the maintainer with the collected LumaCore logs.
+Steam updates select a new hash-specific cache file automatically. The manifest hook requests one network refresh when its required name is missing from a cached table. A failed refresh retains existing entries. Report missing builds with the DLL hash and LumaCore logs.
 
 The runtime fetcher's own logs (`<Steam>\lumacore\misc.log`) note every overlay, cache, and network step so failed pattern resolution can be triaged from user logs.
 
@@ -185,18 +195,70 @@ When Steam spawns a manual `-onlinefix` game process, the CreateProcess hook cla
 
 ---
 
-### Manifest Bind & Fetch (`hooks/client/ManifestBind.cpp` + `runtime/ManifestFetch.cpp`)
+### Runtime manifest acquisition
 
-Manifest download bridge with HTTPS-first URL chain fallback.
+`hooks/client/DepotManifestLoad.cpp` hooks `YldLoadDepotManifest` on the supported
+Steam build. It submits the exact app, depot, GID, and copied branch to
+`ManifestFetch::EnsureAvailable` before invoking Steam with unchanged arguments.
+The hook installs once and the runtime setting controls acquisition. Unsupported
+ABIs and missing patterns appear in `status.json`.
 
-When Steam requests a depot manifest (gid) and the original call fails with a network error, the bridge tries a chain of mirror URLs with `{gid}` substituted into the path. The first server that returns HTTP 200 wins; the response body is written into Steam's internal buffer as if the original call succeeded. Trusted host checking prevents redirects to unexpected domains.
+Two owned workers share one job per depot/GID. They check root `depotcache`,
+`config/depotcache`, app backups, and configured local sources, then try configured
+providers in order. A local source is ready only after validation and publication
+to the active Steam installation's root `depotcache`. Caller waiting and HTTP
+transfers have independent monotonic deadlines. A caller timeout leaves the job
+alive; failed providers have separate negative caches and bounded retries.
 
-Default URL chain (HTTPS first, HTTP as last resort):
-1. `https://manifest.opensteamtool.com/{gid}`
-2. `https://manifest.steam.run/api/manifest/{gid}`
-3. `http://gmrc.wudrm.com/manifest/{gid}`
+LuaTools supplies raw exact manifests. Hubcap supplies exact generation with a
+Bearer key and shared quota reservations. Ryuu premium uses `X-Auth-Key` and an
+app/branch ZIP; reseller uses `/secure_download` for public-branch ZIPs. Runtime
+bundle extraction accepts only the requested depot/GID and checks CRC, sizes,
+member names, duplicate members, and manifest section structure. DepotBox remains
+available for setup metadata in SteaMidra; no standalone manifest-byte endpoint
+has been verified.
 
-The first built-in provider is fetched with its required compatibility User-Agent internally. Custom URLs and the other fallback providers keep LumaCore's normal runtime HTTP User-Agent.
+**Free Sources** is the credential-free source and the only free option SteaMidra
+offers. `sources = ["free"]` walks four routes in order and stops at the first
+manifest whose depot/GID identity verifies: the LuaTools archive, then the
+request-code mirrors ManifestDeX (`manifest.manifestdex.com`), steam.run
+(`manifest.steam.run`) and wudrm (`gmrc.wudrm.com`). The mirrors hand out a
+64-bit manifest request code only, so LumaCore redeems it on the Steam content
+server named by `IContentServerDirectoryService`
+(`/depot/<depot>/manifest/<gid>/5/<code>`) and unpacks the single-member ZIP. No
+depot key is needed: filename maps may stay encrypted and Steam owns the key.
+The group reports the route that answered as `free/<route>` in `status.json` and
+the log, so a dead mirror is visible instead of guessed at.
+
+SteaMidra's Auto LC Setup exports provider settings and DPAPI CurrentUser keys to
+`lumacore/provider_credentials.dat`. The DLL refreshes snapshots after changes.
+Shared `lumacore/state/provider_usage.toml` uses an exclusive byte-range lock on
+`provider_usage.lock` in both languages. Pending and uncertain reservations remain
+charged across usage probes; only definitely-unsent attempts are refunded.
+
+Enable `[manifest_update] enabled = true` to opt in. See `lumacore.toml.example`
+for timeouts, source order, local sources, and optional backup/restore. Existing
+explicit `manifest_fetch.archive_*` settings migrate when the new section is
+absent. `archive_dir` becomes a source, never a publication target. Request-code
+`urls` and Lua callbacks retain a separate compatibility role with no default
+mirrors. Genuine successful 147 replies remain untouched; a manifest file never
+becomes a request code.
+
+`BuildDepotDependency` records primary/shared parent context and applies effective
+pins to both lists. `skipmanifestpin` removes active pins; sorted loading and
+reload of the managed override restore explicit pins when auto-update is disabled.
+Owned/family-shared parents stay outside acquisition. The bounded empty-primary
+guard is experimental and off by default pending transient PICS-refresh proof.`ManifestRetry` records an exact manifest publication plus an observed result-3
+acquisition failure. Its Steam UI companion resumes only that local failed download
+through `SteamClient.Downloads.ResumeAppUpdate`, once per request. Paused, active,
+newly completed, and unrelated downloads are excluded. The companion uses the existing
+webhelper HTML delivery; `retry_debug_delivery` can opt into an already configured
+DevTools port as fallback. `manifest_recovery` reports delivery and observed reacquisition.
+
+Call `LumaCoreShutdown` outside `DllMain` to cancel and join acquisition workers.
+The DLL remains pinned for its other hook lifetimes. Steam alone downloads chunks
+and commits installed/build state. See `docs/ManifestImplementation.md` for test
+coverage and rollout limits.
 
 ---
 
@@ -329,6 +391,12 @@ setManifestid(1001, "1234567890123456789")
 
 Pins the manifest GID for depot 1001. LumaCore reports this GID when Steam asks for the active manifest.
 
+```lua
+pinInstalled(1234567)
+```
+
+Locks an app to its **installed** depot manifests, read from `appmanifest_<appid>.acf` (`InstalledDepots`, older ACFs `Depots`). Steam then treats the app as up to date even when a newer server manifest exists, so a pending game update can no longer gate the launch with a "no internet connection" error when the update network is unreachable: the installed build keeps playing, and updates for that game flow through SteaMidra instead of Steam. Existing mechanisms stay authoritative: explicit `setManifestid` pins, `skipManifestPin` depots, and the built-in auto-update depot list override it; genuinely owned/shared (non-Lua) apps are refused (`pinInstalled` is a no-op for them). Depots that appear only under `SharedDepots` are not pinned.
+
 ### App tickets and etickets
 
 ```lua
@@ -395,6 +463,87 @@ lcHttpPost("https://example.com/api/submit", "payload")
 General-purpose HTTP GET and POST from within Lua scripts. Host-gated to a hardcoded allowlist to prevent data exfiltration by malicious scripts.
 
 ---
+
+## Remove this game (`hooks/ui/RemoveGame.cpp`)
+
+Right-clicking a Lua-added game in the library gets an extra **Remove this
+game** item. Unlike Steam's native *Uninstall* (which deletes files but keeps
+the library entry at "Install"), this removes local content **and** drops the
+card from the library entirely, plus purges the LumaCore-managed leftovers for
+that app.
+
+### Flow
+
+1. `RemoveGame::PublishUiAssets()` — called from `SteamUI::CoreHook` at every
+   startup. Writes `<Steam>\steamui\luma-removegame.js` (the menu script, with
+   the tracked appids baked in) and `<Steam>\steamui\luma-apps.js` (the live
+   appid list the script gates on).
+   **It deliberately does not touch `steamui\index.html`.** Steam verifies the
+   sizes of its own files at every start (`BVerifyInstalledFiles:
+   steamui\index.html is N bytes, expected M`) and re-downloads the whole client
+   package when one differs, so patching that file turned every launch into a
+   client update. Delivery into the live UI happens over the CEF DevTools
+   channel instead (`[dev] cef_debug_port`), which injects the script into the
+   running document and re-injects on every load.
+2. `luma-removegame.js` — appends a **Remove this game** entry to the library
+   game context menu, for Lua-added games only. Host discovery is item-first:
+   Steam renders every context-menu entry as `DIV.contextMenuItem` (readable
+   class literal emitted next to the per-build CSS-module hash) and the
+   `ContextMenu` wrapper takes those items as **direct children**, so the items'
+   `parentElement` is what the entry is appended to. The entry is offered on
+   the **top-level context menu only**: Steam mounts the "Manage" / "Add to"
+   hover flyouts as separate panels after the main menu inside the overlay, and
+   the script patches just the first menu wrapper in DOM order, so the item is
+   never injected into submenus. Current builds emit
+   neither `role="menu"` nor `role="menuitem"` for this menu, and
+   `elementFromPoint()` at the click coordinates lands on the full-viewport
+   `ContextMenuMouseOverlay` (the popup opens with a small gap from the
+   cursor), so ARIA anchors and cursor hit-testing are both unusable. The entry
+   is a clone of a plain sibling item with its label rewritten, which keeps
+   Steam's own item styling. The right-clicked game is identified by the row's
+   `data-appid`/`data-ds-appid` attribute (falling back to the appid inside the
+   row's artwork URLs, `assets/steam/apps/<appid>/` or
+   `steam/apps/<appid>/`, then to the `/library/app/<appid>` route).
+   Gating on "Lua-added" comes from `/luma-apps.js`, a one-line script LumaCore
+   rewrites whenever the tracked set changes; the script fetches it at every
+   right-click and falls back to the list baked into `luma-removegame.js` at
+   startup. On click it runs
+   `SteamClient.Console.ExecCommand("app_uninstall <appid>")` on
+   `window.opener` (the shared JS context; the library page's own SteamClient
+   has no `.Console`). The console command dispatches inside steam.exe's
+   steamui.dll, where LumaCore's AppUninstall hook intercepts never-installed
+   Lua-added apps; `Installs.OpenUninstallWizard` is only a last-resort
+   fallback because the native binding gates on install-manager membership
+   and never reaches steam.exe for never-installed apps.
+3. `RemoveGame::HandleRunFrame(pController)` — called from the
+   `CSteamUIAppControllerRunFrame` hook. Tracks `AppStateFlags` per Lua-tracked
+   library app (seeded on first sight; nothing purged at startup). When a
+   tracked app transitions into `k_EAppStateUninstalled`, `PurgeApp()` runs:
+   - deletes `HKCU\Software\Valve\Steam\Apps\<appid>` (AppTicket/SteamID/Installed)
+   - parses `<LuaDir>\<appid>.lua` for `setManifestid(depot, "gid")` pairs and
+     removes the matching `<SteamInstallPath>\depotcache\<depot>_<gid>.manifest`
+     archive-bridge entries
+   - best-effort removes `steamapps\shadercache\<appid>` leftovers
+   - deletes `config\stplug-in\<appid>.lua` live (falls back to next-start
+     deletion if the file is locked)
+   - marks the app as explicitly removed so the overview path clears only its
+     cached `Owned` bit after the license refresh
+4. The live `.lua` deletion routes through `DirWatch` → `LuaLoader::UnloadFile`
+   → `SteamCapture::RequestLicenseRefresh`, which drains on steamclient's main
+   thread (`MarkLicenseAsChanged` + `ProcessPendingLicenseUpdates`) and queues
+   the SteamUI removal/touch. `CSteamUIAppControllerRunFrame` emits the removal
+   and the card disappears from the running library.
+
+### Scope and guardrails
+
+- **Lua-added games only.** The watcher iterates
+  `LuaLoader::GetLibraryAppIds()`; owned/Steam-provided games are never
+  touched (they would resurface on the next license refresh anyway).
+- `UnloadFile` is deliberately **not** called from the watcher: Lua map
+  mutations belong to the DirWatch monitor thread, and the RunFrame drain's
+  `IsLuaTrackedApp` guard only passes once DirWatch actually drops the id.
+- The menu item is present for every game, but the native purge only fires for
+  Lua-tracked apps; on owned games the item behaves like Steam's own Uninstall.
 
 ## Configuration file (`lumacore.toml`)
 

@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr const char* kManifestRetryScript = R"LUMAJS(@MANIFEST_RETRY_SCRIPT@)LUMAJS";

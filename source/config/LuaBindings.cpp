@@ -314,11 +314,6 @@ int Bind_fetchManifestCodeEx(lua_State* L) {
             DepotKeySet[depotId] = key;
         }
 
-        // Multi-account fix: clearing Steam-provided flags on every addappid
-        // means a secondary account re-patches correctly through ownership.
-        OwnedAppIdSet.erase(depotId);
-        FamilySharedAppIdSet.erase(depotId);
-
         if (g_activeSession) {
             g_activeSession->recordDepot(depotId);
         }
@@ -385,9 +380,26 @@ int Bind_fetchManifestCodeEx(lua_State* L) {
             return luaL_error(L, "setManifestid: gid must be a decimal uint64");
         }
 
-        ManifestOverrides[depotId] = { parsedGid, 0 };
+        RecordManifestPin(depotId, {parsedGid, 0});
         g_manifestDoneByLua.insert(depotIdRaw);
         LOG_LUA_INFO("setManifestid: depot={} gid={}", depotId, parsedGid);
+        return 0;
+    }
+
+    // ── pinInstalled(appId) ───────────────────────────────────────────────
+    // Freeze the app's depots to their installed manifests (read from the
+    // appmanifest_<appId>.acf "Depots" table). Steam then treats the app as
+    // up to date, so a pending game update can no longer gate the launch
+    // with a "no internet connection" error; the user keeps playing the
+    // installed build and updates flow through SteaMidra instead. Explicit
+    // setManifestid pins, skipManifestPin, and the built-in auto-update
+    // depot list stay authoritative.
+    int Bind_pinInstalled(lua_State* L) {
+        if (lua_gettop(L) < 1) {
+            return luaL_error(L, "pinInstalled: need appId");
+        }
+        AppId_t appId = CheckAppId(L, 1, "pinInstalled");
+        PinInstalledAppManifests(appId);
         return 0;
     }
 
@@ -565,7 +577,7 @@ int Bind_fetchManifestCodeEx(lua_State* L) {
     int Bind_skipManifestPin(lua_State* L) {
         if (lua_gettop(L) < 1) return 0;
         AppId_t id = CheckAppId(L, 1, "skipManifestPin");
-        if (id) g_manifestAutoUpdate.insert(id);
+        if (id) RecordAutoUpdate(id);
         return 0;
     }
 

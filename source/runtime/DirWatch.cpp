@@ -7,6 +7,7 @@
 #include "DirWatch.h"
 #include "config/LuaLoader.h"
 #include "hooks/capture/SteamCapture.h"
+#include "hooks/ui/RemoveGame.h"
 #include "Logger.h"
 #include <atomic>
 #include <filesystem>
@@ -141,7 +142,10 @@ namespace DirWatch {
             while (rec) {
                 DWORD act = rec->Action;
                 if (act == FILE_ACTION_ADDED || act == FILE_ACTION_MODIFIED
-                        || act == FILE_ACTION_REMOVED) {
+                        || act == FILE_ACTION_REMOVED || act == FILE_ACTION_RENAMED_NEW_NAME
+                        || act == FILE_ACTION_RENAMED_OLD_NAME) {
+                    if (act == FILE_ACTION_RENAMED_NEW_NAME) act = FILE_ACTION_ADDED;
+                    if (act == FILE_ACTION_RENAMED_OLD_NAME) act = FILE_ACTION_REMOVED;
                     std::wstring_view fn(rec->FileName, rec->FileNameLength / sizeof(wchar_t));
                     if (fn.size() >= 4 && fn.substr(fn.size() - 4) == L".lua") {
                         std::string name(fn.size(), '\0');
@@ -184,7 +188,9 @@ namespace DirWatch {
     };
 
     static std::atomic<bool> g_alive{false};
-    static std::thread        g_MonitorThread;
+    // Explicit Stop owns joining. A pinned DLL may terminate under the loader
+    // lock, where a joinable std::thread destructor would abort the process.
+    static std::thread& g_MonitorThread = *new std::thread;
     static std::vector<std::string> g_dirs;
 
     // Rebuild the evts/idxMap pair after a slot reopens (or dies). Cheap,
@@ -288,6 +294,14 @@ namespace DirWatch {
 
             if (!ordering.empty()) {
                 LOG_PKGCH_INFO("DirWatch: processing {} Lua file change(s)", ordering.size());
+                bool policyChanged = std::any_of(ordering.begin(), ordering.end(), [](const std::string& p) {
+                    return std::filesystem::path(p).filename() == "00_LetUpdate_override.lua";
+                });
+                if (policyChanged) {
+                    LuaLoader::ReloadDirectories(g_dirs);
+                    SteamCapture::RequestLicenseRefresh("dirwatch-policy");
+                    continue;
+                }
                 for (const auto& fullPath : ordering) {
                     if (acc[fullPath] == FILE_ACTION_REMOVED) {
                         if (std::filesystem::exists(fullPath))
@@ -295,10 +309,14 @@ namespace DirWatch {
                         else
                             LuaLoader::UnloadFile(fullPath);
                     } else {
+                        // A re-added .lua cancels a pending "Remove this
+                        // game" deletion: the user put the file back, so it
+                        // must survive the next startup's purge.
+                        RemoveGame::CancelPendingLuaDeletion(fullPath);
                         LuaLoader::ParseFile(fullPath);
                     }
                 }
-                SteamCapture::NotifyLicenseChanged();
+                SteamCapture::RequestLicenseRefresh("dirwatch");
                 LOG_PKGCH_INFO("DirWatch: refresh completed");
             }
         }

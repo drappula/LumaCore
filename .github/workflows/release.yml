@@ -75,29 +75,34 @@ jobs:
         # target it ("Visual Studio 18" is unknown there). Ninja only
         # needs cl.exe on PATH, which the MSVC step above provides.
         shell: pwsh
-        run: cmake -S source -B build -G "Ninja Multi-Config"
+        run: cmake -S source -B build -G "Ninja Multi-Config" "-DLUMACORE_VERSION=${{ steps.version.outputs.tag }}" -DLUMACORE_MANIFEST_TESTS=ON -DLUMACORE_STEAMUI_TESTS=ON -DLUMACORE_UNIT_TESTS=ON
       - name: Build Release
         shell: pwsh
         run: cmake --build build --config Release --parallel
       - name: Build Debug
         shell: pwsh
         run: cmake --build build --config Debug --parallel
+      - name: Run tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Debug --output-on-failure
+          node --test source/tests/ManifestRetry.test.cjs
       - name: Verify DLLs
         shell: pwsh
         run: |
-          foreach ($dll in @("LumaCore.dll", "LumaCorePayload.dll", "xinput1_4.dll")) {
+          foreach ($dll in @("LumaCore.dll", "LumaCorePayload.dll", "xinput1_4.dll", "version.dll")) {
             foreach ($cfg in @("Release", "Debug")) {
               $p = Join-Path "build" (Join-Path $cfg $dll)
               if (-not (Test-Path -LiteralPath $p)) { throw "Missing $p" }
             }
           }
-          echo "All 3 DLLs present in both configs."
+          echo "All 4 DLLs present in both configs."
       - name: Pack artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           foreach ($cfg in @("Release", "Debug")) {
-            $files = @("LumaCore.dll", "LumaCorePayload.dll", "xinput1_4.dll") | ForEach-Object { Join-Path "build" (Join-Path $cfg $_) }
+            $files = @("LumaCore.dll", "LumaCorePayload.dll", "xinput1_4.dll", "version.dll") | ForEach-Object { Join-Path "build" (Join-Path $cfg $_) }
             Compress-Archive -Force -Path $files -DestinationPath "dist\$cfg.zip"
           }
           Get-ChildItem dist

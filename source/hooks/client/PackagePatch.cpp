@@ -213,21 +213,35 @@ namespace {
             }
         }
 
+        SteamCapture::DrainMainThreadWork("LoadPackage");
         return result;
     }
 
     LM_HOOK(CheckAppOwnership, bool, void* pObj, AppId_t appId, AppOwnership* pOwn) {
         bool result = oCheckAppOwnership(pObj, appId, pOwn);
-        if (pOwn && LuaLoader::HasDepot(appId)) {
+        if (pOwn && LuaLoader::GetManifestPolicy()->depots.contains(appId)) {
             const auto originalReleaseState = pOwn->ReleaseState;
             const auto originalExistInPackageNums = pOwn->ExistInPackageNums;
             const bool originalBorrowed = pOwn->bBorrowed;
             const bool originalFamilyShared = pOwn->bFamilyShared;
             const bool released = originalReleaseState == EAppReleaseState::Released;
-            const bool steamProvided = result && originalExistInPackageNums > 1 && released;
+
+            // A released app is genuinely Steam-provided when either Steam
+            // reported more than one matching package, or it reported at least
+            // one package backed by a REAL non-zero package id. The `> 1` test
+            // alone marks a single-package license as not-owned, which the
+            // else-branch below then spoofs; and PackageId 0 / 0xFFFFFFFF
+            // carry no license at all, so neither may count as proof.
+            constexpr PackageId_t kPackageIdInvalid = 0xFFFFFFFFu;
+            const bool realNonZeroPackageId =
+                pOwn->PackageId != 0 && pOwn->PackageId != kPackageIdInvalid;
+            const bool directNonZeroPackageLicense =
+                result && released && realNonZeroPackageId && originalExistInPackageNums >= 1;
+            const bool steamProvided =
+                result && released
+                && (originalExistInPackageNums > 1 || directNonZeroPackageLicense);
             const bool familyShared = steamProvided && (originalBorrowed || originalFamilyShared);
-            if (result && originalExistInPackageNums > 1
-                && released) {
+            if (steamProvided) {
                 if (familyShared) {
                     LuaLoader::MarkFamilyShared(appId);
                 } else {
@@ -243,6 +257,7 @@ namespace {
                     originalExistInPackageNums, static_cast<int>(originalReleaseState),
                     originalBorrowed, originalFamilyShared);
             } else {
+                LuaLoader::MarkNotSteamProvided(appId);
                 HookStatus::RecordOwnershipCheck(
                     appId, true, false, false,
                     static_cast<int32_t>(originalReleaseState),
@@ -281,9 +296,11 @@ namespace {
                     }
                 }
 
+                SteamCapture::DrainMainThreadWork("CheckAppOwnership");
                 return true;
             }
         }
+        SteamCapture::DrainMainThreadWork("CheckAppOwnership");
         return result;
     }
 
@@ -333,12 +350,11 @@ namespace {
     LM_HOOK(SendCallbackToPipe, bool, void* pSteamEngine, HSteamPipe hSteamPipe,
               HSteamUser iClientUser, int iCallback, void* pCallbackData, int cubCallbackData) {
         if (iCallback == AppLicensesChanged_t::k_iCallback) {
-            // Ported from Aether (OwnershipHooks::h_SendCallbackToPipe): force
-            // the "licenses changed" flag so Steam re-reads ownership. Without
-            // this, a boot where the one-shot LoadPackage / GetPackageInfo
-            // windows were missed (fresh build + late pattern download, beta
-            // boot timing) deadlocks: we never capture the package manager and
-            // Steam never queries ownership back into us.
+            // Force the "licenses changed" flag so Steam re-reads ownership.
+            // Without this, a boot where the one-shot LoadPackage /
+            // GetPackageInfo windows were missed (fresh build + late pattern
+            // download, beta boot timing) deadlocks: we never capture the
+            // package manager and Steam never queries ownership back into us.
             if (pCallbackData && cubCallbackData >= 1)
                 *static_cast<bool*>(pCallbackData) = true;
             return oSendCallbackToPipe(pSteamEngine, hSteamPipe, iClientUser,

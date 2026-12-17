@@ -1,0 +1,9 @@
+// Auto-generated from cmake/LumaCoreVersion.h.in -- DO NOT EDIT.
+// Version is resolved by CMake at configure time:
+//   - CI passes -DLUMACORE_VERSION=<release tag> explicitly (the tag is
+//     created only after the build, so git describe cannot see it yet);
+//   - local builds fall back to `git describe --tags --dirty --always`;
+//   - absent git / tags, the version is "dev".
+#pragma once
+
+#define LUMACORE_VERSION "@LUMACORE_VERSION@"

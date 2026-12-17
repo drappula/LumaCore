@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <windows.h>
+#include "runtime/ManifestTypes.h"
 
 namespace Settings {
 
@@ -16,6 +17,7 @@ namespace Settings {
     void Load(const std::string& configPath);
     struct ReloadResult { bool reloaded = false; bool luaPathsChanged = false; };
     ReloadResult ReloadIfChanged();
+    std::shared_ptr<const ManifestUpdate::Config> ManifestConfig();
 
     // [log]
     inline LogLevel logLevel = LogLevel::Debug;
@@ -46,15 +48,9 @@ namespace Settings {
 
     // [pattern_fetch] mirror
     // Optional URL template for the pattern repo, with {subdir} and {sha}
-    // placeholders. Empty string means "no override; go straight to the
-    // GitHub primary -> jsDelivr -> gitflic -> local cache fallback chain".
+    // placeholders. On a cache miss, the mirror precedes the built-in
+    // LuaTools -> GitHub -> jsDelivr chain.
     inline std::string patternMirror;
-
-    // [pattern_fetch] gitflic_enabled
-    // gitflic.ru fallback for users in regions where github + jsdelivr are
-    // blocked or rate-limited (RU primarily). Sits after the github + cdn
-    // legs and before the local cache. Set to false to skip it entirely.
-    inline bool patternGitflicEnabled = true;
 
     // [pattern_fetch] require_signed
     // When true, the pattern fetcher refuses every TOML body whose .sig
@@ -83,18 +79,23 @@ namespace Settings {
     // Single-string [manifest_fetch] url = "..." is honoured for back-compat
     // by Settings::Load: when present it OVERRIDES the chain (single-URL mode).
     // [manifest_fetch] urls = [...] takes precedence over the single form.
-    inline std::vector<std::string> manifestFetchUrls = {
-        "https://manifest.opensteamtool.com/{gid}",
-        "https://manifest.steam.run/api/manifest/{gid}",
-        "http://gmrc.wudrm.com/manifest/{gid}",
-    };
+    inline std::vector<std::string> manifestFetchUrls;
 
-    // Total wall clock the recv handler waits on the HTTP future before
-    // giving up and letting the original eresult fall through. Applied
-    // per-provider; the chain stops as soon as one returns a code, so a
-    // healthy first provider doesn't pay the budget of the slow ones.
+    // Total deadline for explicitly configured request-code compatibility.
     inline int manifestFetchTimeoutSec = 12;
     inline std::vector<std::string> manifestFetchTrustedHosts;
+
+    // [manifest_fetch] archive_*
+    //
+    // Migration inputs only when manifest_update is absent. Runtime code
+    // consumes ManifestConfig() instead of these mutable parsing fields.
+    inline bool manifestFetchArchiveEnabled = true;
+    inline std::string manifestFetchArchiveUrl =
+        "https://manifest.luastools.xyz/m/{depotid}/{gid}";
+    // Empty = auto-resolve: HKCU\Software\Valve\Steam SteamPath, falling
+    // back to <steam root next to LumaCore.dll>\depotcache.
+    inline std::string manifestFetchArchiveDir;
+
     inline bool statsEnableApi = true;
     inline bool processExtensionEnabled = false;
     inline std::string processExtensionX86;
@@ -106,12 +107,40 @@ namespace Settings {
     // only Lua-level decoy / ticket forging is needed (no multiplayer bridge).
     inline bool onlineFixInjectEnabled = true;
 
+    // Whether a masked (480) session tells friends the real game name instead
+    // of showing as "Spacewar". Presence only — the wire identity stays 480
+    // either way. false leaves the masked session anonymous on the friends
+    // list, which is what you want for private testing.
+    inline bool onlineFixShowPresence = true;
+
+    // Per-app policy, empty = no opinion. Exact appids.
+    //   mask_apps     run this app masked even without the -onlinefix flag
+    //   presence_apps limit the name override to these apps (empty = every app)
+    //   exclude_apps  never mask this app; beats mask_apps and -onlinefix,
+    //                 because the game asked to stay on its real identity
+    inline std::vector<uint32_t> onlineFixMaskApps;
+    inline std::vector<uint32_t> onlineFixPresenceApps;
+    inline std::vector<uint32_t> onlineFixExcludeApps;
+
     // [steamstub]
     // When true, SteamStubAuto automatically activates the Spacewar route
     // for Lua-tracked games that have SteamStub protection and aren't
     // owned. Set to false to disable automatic bypass (manual stub flag
     // override in the Lua pattern still works).
     inline bool steamstubAutoEnabled = false;
+
+    // [dev]
+    // CEF DevTools port. Non-zero makes LumaCore append
+    // --remote-debugging-port=127.0.0.1:<port> to the steamwebhelper BROWSER
+    // process (the only one spawned without a --type= switch). That exposes
+    // the Chrome DevTools Protocol for the Steam UI, which is what lets the
+    // library menu script be injected at runtime — and re-injected on every
+    // document load — instead of patching steamui\index.html, a file Steam's
+    // startup file verification keeps restoring. It doubles as a live DOM
+    // debugger (devtools at 127.0.0.1:<port>).
+    // Security: any local process that can reach the port can drive the UI's
+    // SteamClient surface, so leave this at 0 unless actively debugging.
+    inline int cefDebugPort = 0;
 
     // [boot]
     // When true, BootDiag::ReportMissing shows a MessageBoxA popup with

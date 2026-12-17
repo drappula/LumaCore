@@ -25,6 +25,9 @@
 #include <utility>
 
 namespace LuaLoader::Internal {
+    std::recursive_mutex g_stateMutex;
+    std::unordered_map<std::string, std::unordered_map<uint64_t, ManifestOverride>> g_fileManifestPins;
+    std::unordered_map<std::string, std::unordered_set<AppId_t>> g_fileAutoUpdate;
 
     // ── Global state definitions ──────────────────────────────────────────
     lua_State* g_lua_state = nullptr;
@@ -130,6 +133,7 @@ namespace LuaLoader::Internal {
             // compiled in case scripts start using it.
             // {"pinapp",            &Bind_pinApp},
             {"setmanifestid",        &Bind_setManifestid},
+            {"pininstalled",         &Bind_pinInstalled},
             {"setappticket",         &Bind_setAppticket},
             {"seteticket",           &Bind_setEticket},
             {"setstat",              &Bind_setStat},
@@ -143,6 +147,9 @@ namespace LuaLoader::Internal {
             {"forcedenuvo",          &Bind_forcedenuvo},
             {"skipmanifestpin",      &Bind_skipManifestPin},
             {"addprocess",           &Bind_addprocess},
+            // BST-compatible aliases (OpenSteamTool / BetterSteamTools scripts).
+            {"http_get",             &Bind_lcHttpGet},
+            {"http_post",            &Bind_lcHttpPost},
         };
 
         // _G.__index resolver: any global that isn't directly defined gets
@@ -259,6 +266,7 @@ namespace LuaLoader::Internal {
             {"addAppId",      "addappid"},
             {"addToken",      "addtoken"},
             {"setManifestid", "setmanifestid"},
+            {"pinInstalled",  "pininstalled"},
             {"setAppTicket",  "setappticket"},
             {"setEticket",    "seteticket"},
             {"setStat",       "setstat"},
@@ -272,6 +280,8 @@ namespace LuaLoader::Internal {
             {"forceDenuvo",          "forcedenuvo"},
             {"skipManifestPin",      "skipmanifestpin"},
             {"addProcess",           "addprocess"},
+            {"httpGet",              "http_get"},
+            {"httpPost",             "http_post"},
         };
         for (const auto& alias : kCamelAliases) {
             for (const auto& b : kBindings) {

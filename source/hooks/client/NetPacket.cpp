@@ -7,9 +7,9 @@
 #include "Steam/NetPacketLayout.h"
 #include "hooks/client/NetPacket_AccessToken.h"
 #include "hooks/client/NetPacket_UserStats.h"
+#include "hooks/client/NetPacket_AchievementUi.h"
 #include "hooks/client/NetPacket_ETicket.h"
 #include "hooks/client/NetPacket_Manifest.h"
-#include "hooks/client/NetPacket_FamilySharing.h"
 #include "hooks/client/NetPacket_OnlineFix.h"
 #include "hooks/client/NetPacket_SteamStub.h"
 #include "hooks/client/RichPresence.h"
@@ -68,8 +68,11 @@ static std::mutex s_rxLock;
 static std::mutex s_txLock;
 
 // ── Hash constants for service dispatch ──────
-constexpr uint32_t HASH_JOB_NotifyRunningApps      = LcFnvHash("FamilyGroupsClient.NotifyRunningApps#1");
 constexpr uint32_t HASH_JOB_GetUserStats            = LcFnvHash("Player.GetUserStats#1");
+constexpr uint32_t HASH_JOB_GetGameAchievements     = LcFnvHash("Player.GetGameAchievements#1");
+constexpr uint32_t HASH_JOB_GetUserAchievements     = LcFnvHash("Player.GetUserAchievements#1");
+constexpr uint32_t HASH_JOB_AchievementsInfo        = LcFnvHash("Achievements.GetInfo#1");
+constexpr uint32_t HASH_JOB_AchievementsUser        = LcFnvHash("Achievements.GetUserAchievements#1");
 constexpr uint32_t HASH_JOB_GetManifestRequestCode  = LcFnvHash("ContentServerDirectory.GetManifestRequestCode#1");
 
 // ── TX service dispatch ──────────────────────
@@ -87,6 +90,27 @@ static bool RouteTxService(const char* targetJobName,
                            const uint8_t* pBody, uint32_t cbBody,
                            const uint8_t* pHdr, uint32_t cbHdr) {
     const uint32_t hash = LcFnvHash(targetJobName);
+
+    // Library achievement page (newer Steam clients): observe the paired
+    // schema/user calls. Requests leave untouched; the user-state reply is
+    // rebuilt from LumaCore's ledger on the way back in.
+    if (hash == HASH_JOB_GetGameAchievements) {
+        NetPacket::Handlers::AchievementUi::OnSendSchema(pBody, cbBody, pHdr, cbHdr);
+        return false;
+    }
+    if (hash == HASH_JOB_GetUserAchievements) {
+        NetPacket::Handlers::AchievementUi::OnSendUser(pBody, cbBody, pHdr, cbHdr);
+        return false;
+    }
+    if (hash == HASH_JOB_AchievementsInfo) {
+        NetPacket::Handlers::AchievementUi::OnSendAchievementsInfo(pBody, cbBody, pHdr, cbHdr);
+        return false;
+    }
+    if (hash == HASH_JOB_AchievementsUser) {
+        NetPacket::Handlers::AchievementUi::OnSendAchievementsUser(pBody, cbBody, pHdr, cbHdr);
+        return false;
+    }
+
     for (const auto& entry : kTxServiceDispatch) {
         if (entry.hash == hash) return entry.handler(pBody, cbBody, pHdr, cbHdr);
     }
@@ -97,7 +121,10 @@ static void RouteOutboundDispatch(EMsg eMsg, const uint8_t* pBody, uint32_t cbBo
                                   const uint8_t* pHdr, uint32_t cbHdr) {
     NetPacket::s_tx.PatchBody = false;
     switch (eMsg) {
-    case k_EMsgServiceMethodCallFromClient: {
+    // Newer Steam builds send the same service calls under eMsg 146 instead
+    // of 151. Without this case none of the service handlers below fire.
+    case k_EMsgServiceMethodCallFromClient:
+    case k_EMsgServiceMethod: {
         CMsgProtoBufHeader hdr;
         if (hdr.ParseFromArray(pHdr, cbHdr) && hdr.has_target_job_name()) {
             NetPacket::s_tx.PatchBody = RouteTxService(hdr.target_job_name().c_str(), pBody, cbBody, pHdr, cbHdr);
@@ -122,6 +149,9 @@ static void RouteOutboundDispatch(EMsg eMsg, const uint8_t* pBody, uint32_t cbBo
         return;
     case k_EMsgClientStoreUserStats2:
         NetPacket::s_tx.PatchBody = NetPacket::Handlers::UserStats::HandleSend_ClientStoreUserStats2(pBody, cbBody);
+        // Record the game's own unlocks before they go to Steam. The ledger is
+        // independent of Steam's cache, which is emptied for unowned apps.
+        NetPacket::Handlers::AchievementUi::OnStoreUserStats2(pBody, cbBody);
         return;
     case k_EMsgClientGetAppOwnershipTicket:
         return;
@@ -142,8 +172,20 @@ static void RouteRxService(const char* targetJobName,
                            const uint8_t* pBody, uint32_t cbBody,
                            const uint8_t* pHdr, uint32_t cbHdr) {
     const uint32_t hash = LcFnvHash(targetJobName);
-    if (hash == HASH_JOB_NotifyRunningApps) {
-        NetPacket::Handlers::FamilySharing::ClearBody(pBody, cbBody);
+    if (hash == HASH_JOB_GetGameAchievements) {
+        NetPacket::Handlers::AchievementUi::OnRecvSchema(pHdr, cbHdr, pBody, cbBody);
+        return;
+    }
+    if (hash == HASH_JOB_GetUserAchievements) {
+        NetPacket::Handlers::AchievementUi::OnRecvUser(pHdr, cbHdr, pBody, cbBody);
+        return;
+    }
+    if (hash == HASH_JOB_AchievementsInfo) {
+        NetPacket::Handlers::AchievementUi::OnRecvAchievementsInfo(pHdr, cbHdr, pBody, cbBody);
+        return;
+    }
+    if (hash == HASH_JOB_AchievementsUser) {
+        NetPacket::Handlers::AchievementUi::OnRecvAchievementsUser(pHdr, cbHdr, pBody, cbBody);
         return;
     }
     for (const auto& entry : kRxServiceDispatch) {
@@ -181,10 +223,13 @@ static void RouteInboundDispatch(EMsg eMsg, const uint8_t* pBody, uint32_t cbBod
         }
         return;
     }
-    case k_EMsgClientSharedLibraryLockStatus:
-    case k_EMsgClientSharedLibraryStopPlaying:
-        NetPacket::Handlers::FamilySharing::ClearBody(pBody, cbBody);
-        return;
+    // k_EMsgClientSharedLibraryLockStatus (9405) and
+    // k_EMsgClientSharedLibraryStopPlaying (9406) are deliberately NOT handled.
+    // Clearing them was the family-share bypass, and Valve patched it: the
+    // frames still arrive, the client still acts on the lock, so swallowing
+    // them only removed the notification while leaving the session inconsistent
+    // — which is what produced logouts and loss of access to owned games.
+    // Steam's own family rules are left to run.
     }
 }
 

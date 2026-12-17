@@ -31,12 +31,20 @@
 //   loader              string (proxy that loaded LumaCore)
 //   hook_target         string (diversion or active_steamclient)
 //   hook_module         string (path used for steamclient hook resolution)
+//   ipc_rtti_drift      object (IPC spec vs live RTTI vtable drift)
 
 #include <cstdint>
 #include <string>
 #include <string_view>
 
 namespace HookStatus {
+    void RecordManifestRecovery(uint32_t app, std::string state, bool verified);
+    void RecordManifestAcquisition(uint32_t app, uint32_t depot, uint64_t gid,
+                                   std::string state, std::string provider,
+                                   std::string reason, int64_t retryEpoch);
+    void RecordManifestHook(bool attached, uint32_t app, uint32_t depot, uint64_t gid,
+                            int32_t original, uint64_t waitUs, uint64_t originalUs,
+                            std::string result);
 
     void SetBuildId(std::string buildId);
     void SetBinarySnapshot(std::string steamExePath,
@@ -81,6 +89,16 @@ namespace HookStatus {
     void RecordPatternStatus(std::string moduleName, std::string source,
                              bool cacheHit, std::string networkResult,
                              std::string lastError);
+    // Pre-serialized object published as ipc_rtti_drift: how the IPC spec TOML
+    // compares against the live RTTI vtable tables. A stale spec and a
+    // mis-indexed vtable produce no signature mismatch, so this is the only
+    // place that difference is visible before a hook misbehaves.
+    void SetIpcRttiDrift(std::string json);
+    // Why the last game launch did or did not get the 480 mask: "manual-flag",
+    // "steamstub-auto", "steamstub-ticket-missing", "foreign-mask-on-disk" or
+    // "none". "foreign-mask-on-disk" means an online-fix/SteamFix crack was
+    // found next to the exe and LumaCore deliberately stayed out of its way.
+    void SetOnlineFixRoute(std::string reason);
     void RecordSteamUiLateRetry(std::string result);
     void RecordSteamStubDetection(std::uint32_t appId, std::string source,
                                   std::string method, std::string image,
@@ -98,6 +116,13 @@ namespace HookStatus {
     void SetStartupSafety(std::string phase, bool safe, std::string deferredReason);
     void SetMappedLoaders(std::string mappedLoaders);
     void SetDiversionState(bool validated, std::string reason);
+    // How the steamclient handle was obtained: "live-mapped" (Steam's own
+    // mapping, no LoadLibrary), "loaded-fallback" (budget spent, old load
+    // path) or "unavailable". Published as steamclient_attach in status.json.
+    // This exists because Release defines only LUMACORE_DIAGNOSTICS_ENABLED,
+    // not LUMACORE_LOGGING_ENABLED, so every LOG_* macro compiles to ((void)0)
+    // and a log line would leave nothing to inspect.
+    void SetSteamclientAttachState(std::string state);
     void SetDiversionDetails(bool fileReady, bool loadReady,
                              std::string strategy, std::string lastError);
     void SetSteamUiAttachState(std::string state, int attempts, bool activeFallbackUsed);

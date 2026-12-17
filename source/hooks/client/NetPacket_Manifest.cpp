@@ -6,6 +6,7 @@
 #include "hooks/client/NetPacket.h"
 #include "config/LuaLoader.h"
 #include "runtime/ManifestFetch.h"
+#include "runtime/ManifestContext.h"
 #include "runtime/Logger.h"
 
 namespace NetPacket::Handlers::DepotFallback {
@@ -25,11 +26,14 @@ bool HandleSend(const uint8_t* pBody, uint32_t cbBody,
     const uint64_t gid    = req.manifest_id();
     const AppId_t appId   = req.has_app_id() ? req.app_id() : 0;
 
-    if (!LuaLoader::HasDepot(depotId)) {
+    ManifestUpdate::Request request{appId, depotId, gid, req.has_app_branch() ? req.app_branch() : "public", true};
+    if (!ManifestContext::Eligible(*LuaLoader::GetManifestPolicy(), request)) {
         LOG_PKTRT_DEBUG("{{\"evt\":\"DepotFallback\",\"act\":\"send\",\"skip\":\"not-in-addappid\",\"depot\":{},\"gid\":{}}}",
                    depotId, gid);
         return false;
     }
+
+    ManifestFetch::Enqueue(request);
 
     CMsgProtoBufHeader hdr;
     if (!hdr.ParseFromArray(pHdr, cbHdr) || !hdr.has_jobid_source()) {
@@ -56,6 +60,11 @@ void HandleRecv(const uint8_t* pHdr, uint32_t cbHdr,
         return;
     }
     const uint64_t jobId = hdr.jobid_target();
+
+    if (hdr.eresult() == static_cast<int32_t>(k_EResultOK)) {
+        ManifestFetch::Discard(jobId);
+        return;
+    }
 
     auto resolved = ManifestFetch::Resolve(jobId);
     if (!resolved) {

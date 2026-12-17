@@ -244,6 +244,11 @@ namespace {
     }
 
     LM_HOOK(RequiresLegacyCDKey, bool, void* pUser, AppId_t appId, uint32_t* pOut) {
+        // Lua-tracked apps answer the legacy-key question locally: Steam's
+        // legacy-key request (k_EMsgClientGetLegacyGameKey, 730) is only
+        // emitted when this check says "a key is required", and the local
+        // NetPacket 730/785 answering path is not implemented yet. Reporting
+        // "no key needed" keeps the launch flowing until that path lands.
         if (LuaLoader::HasDepot(appId)) {
             LOG_LICENSECH_INFO("RequiresLegacyCDKey: appId={} suppressed (Lua-tracked)", appId);
             if (pOut) *pOut = 0;

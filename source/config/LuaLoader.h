@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <string>
 #include <vector>
+#include <memory>
 
 namespace LuaLoader {
     bool HasDepot(AppId_t appId);
@@ -23,6 +24,7 @@ namespace LuaLoader {
     bool IsStatsManagedApp(AppId_t appId);
     void MarkOwned(AppId_t appId);
     void MarkFamilyShared(AppId_t appId);
+    void MarkNotSteamProvided(AppId_t appId);
     std::vector<AppId_t> GetAllDepotIds();
     std::vector<AppId_t> GetLibraryAppIds();
     std::vector<uint8> GetDecryptionKey(AppId_t appId);
@@ -44,6 +46,7 @@ namespace LuaLoader {
     // Otherwise returns the built-in pool. PacketRouter tries each in order.
     const uint64_t* GetStatSteamIdPool(AppId_t appId, size_t& outCount);
     bool pinApp(AppId_t appId);
+    void PinInstalledAppManifests(AppId_t appId);
 
     // .lua mtime indexed per appid so the host can feed Steam's "added"
     // timestamp from when the user dropped the .lua file in. The library
@@ -57,6 +60,17 @@ namespace LuaLoader {
           uint64_t size;
     };
     const std::unordered_map<uint64_t, ManifestOverride>& GetManifestOverrides();
+    struct ManifestPolicy {
+        std::unordered_set<AppId_t> trackedApps, depots, steamProvided, autoUpdate;
+        std::unordered_map<uint64_t, ManifestOverride> pins;
+        bool Eligible(AppId_t app, AppId_t depot, AppId_t verifiedParent = 0) const {
+            return app && depot && trackedApps.contains(app) && depots.contains(depot)
+                && !steamProvided.contains(app) && !steamProvided.contains(depot)
+                && (!verifiedParent || !steamProvided.contains(verifiedParent));
+        }
+    };
+    std::shared_ptr<const ManifestPolicy> GetManifestPolicy();
+    void ReloadDirectories(const std::vector<std::string>& directories);
 
     void ParseFile(const std::string& filePath);
     void UnloadFile(const std::string& filePath);

@@ -13,9 +13,12 @@
 // available through luaL_loadbuffer's chunk name.
 
 #include "config/LuaLoaderInternal.h"
+#include "config/AcfPolicy.h"
+#include "hooks/ui/RemoveGame.h"
 #include "runtime/ManifestFetch.h"
 #include "runtime/HookStatus.h"
 #include "runtime/Logger.h"
+#include "hooks/client/DecryptionKeyHook.h"
 
 #include <lua.hpp>
 #include <algorithm>
@@ -27,24 +30,68 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
+#include <atomic>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+// Depots that must keep flowing through Steam's normal auto-update even when
+// a script pins manifests. pinInstalled() and the setManifestid fallback
+// scanner both consult this list.
+static const std::unordered_set<uint64_t> kAutoUpdateDepots = {
+    228981,228982,228983,228984,228985,228986,228987,
+    228988,228989,228990,229000,229001,229002,229003,
+    229004,229005,229006,229007,229010,229011,229012,
+    229020,229030,229031,229032,229033,220211,
+};
+
+namespace {
+    std::atomic<std::shared_ptr<const LuaLoader::ManifestPolicy>> g_policy{std::make_shared<const LuaLoader::ManifestPolicy>()};
+    unsigned g_policyBatchDepth = 0;
+    struct PolicyBatch {
+        PolicyBatch() { ++g_policyBatchDepth; }
+        ~PolicyBatch() { if (--g_policyBatchDepth == 0) LuaLoader::Internal::PublishManifestPolicy(); }
+    };
+}
+namespace LuaLoader::Internal {
+    void PublishManifestPolicy() {
+        if (g_policyBatchDepth) return;
+        auto p = std::make_shared<ManifestPolicy>();
+        p->trackedApps = LibraryAppIdSet;
+        for (const auto& [depot, key] : DepotKeySet) p->depots.insert(depot);
+        p->steamProvided = OwnedAppIdSet;
+        p->steamProvided.insert(FamilySharedAppIdSet.begin(), FamilySharedAppIdSet.end());
+        p->autoUpdate = g_manifestAutoUpdate;
+        p->pins = ManifestOverrides;
+        for (auto depot : p->autoUpdate) p->pins.erase(depot);
+        for (auto depot : kAutoUpdateDepots) p->pins.erase(depot);
+        g_policy.store(std::move(p));
+    }
+    void RecordManifestPin(uint64_t depot, ManifestOverride pin) {
+        if (g_activeSession) g_fileManifestPins[g_activeSession->currentFile][depot] = pin;
+        if (!g_manifestAutoUpdate.contains(static_cast<AppId_t>(depot)) && !kAutoUpdateDepots.contains(depot)) ManifestOverrides[depot] = pin;
+    }
+    void RecordAutoUpdate(AppId_t depot) {
+        if (g_activeSession) g_fileAutoUpdate[g_activeSession->currentFile].insert(depot);
+        g_manifestAutoUpdate.insert(depot);
+        ManifestOverrides.erase(depot);
+    }
+}
+
 namespace LuaLoader {
+    std::shared_ptr<const ManifestPolicy> GetManifestPolicy() { return g_policy.load(); }
 
     // ── public query surface ──────────────────────────────────────────────
     bool HasDepot(AppId_t depotId) {
-        using namespace Internal;
-        return DepotKeySet.count(depotId)
-            && !OwnedAppIdSet.count(depotId)
-            && !FamilySharedAppIdSet.count(depotId);
+        auto policy = GetManifestPolicy();
+        return policy->depots.contains(depotId) && !policy->steamProvided.contains(depotId);
     }
 
     bool IsOwned(AppId_t appId) {
@@ -58,9 +105,7 @@ namespace LuaLoader {
     }
 
     bool IsSteamProvidedApp(AppId_t appId) {
-        using namespace Internal;
-        return OwnedAppIdSet.count(appId) > 0
-            || FamilySharedAppIdSet.count(appId) > 0;
+        return GetManifestPolicy()->steamProvided.contains(appId);
     }
 
     bool IsLuaTrackedApp(AppId_t appId) {
@@ -83,18 +128,32 @@ namespace LuaLoader {
 
     void MarkOwned(AppId_t appId) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        if (OwnedAppIdSet.contains(appId) && !FamilySharedAppIdSet.contains(appId)) return;
         FamilySharedAppIdSet.erase(appId);
         if (OwnedAppIdSet.insert(appId).second) {
             LOG_PACKAGE_INFO("Marking app {} as owned", appId);
         }
+        PublishManifestPolicy();
     }
 
     void MarkFamilyShared(AppId_t appId) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        if (FamilySharedAppIdSet.contains(appId) && !OwnedAppIdSet.contains(appId)) return;
         OwnedAppIdSet.erase(appId);
         if (FamilySharedAppIdSet.insert(appId).second) {
             LOG_PACKAGE_INFO("Marking app {} as family-shared", appId);
         }
+        PublishManifestPolicy();
+    }
+
+    void MarkNotSteamProvided(AppId_t appId) {
+        using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        bool removed = OwnedAppIdSet.erase(appId) != 0;
+        removed = FamilySharedAppIdSet.erase(appId) != 0 || removed;
+        if (removed) PublishManifestPolicy();
     }
 
     std::vector<AppId_t> GetAllDepotIds() {
@@ -183,6 +242,80 @@ namespace LuaLoader {
         return Internal::ManifestOverrides;
     }
 
+    // ── pinInstalled app manifests ────────────────────────────────────────
+    // Records <appId>'s installed depot manifests (from its appmanifest ACF)
+    // as implicit manifest overrides. Steam then reports the app as up to
+    // date even when a newer server manifest exists, so the pre-launch
+    // update gate stops demanding a network fetch first — which is what
+    // surfaces the "no internet connection" block when the network is
+    // unreachable. Explicit setManifestid pins, skipManifestPin, and the
+    // built-in auto-update depot list all stay authoritative.
+    namespace {
+        // depot id -> installed manifest gid from the ACF "Depots" table.
+        //
+        // The parse itself lives in config/AcfPolicy.h so it can be driven by
+        // the unit suite: a truncated file, another app's file, and a nil gid
+        // all have to be refused here, because every row returned becomes a
+        // manifest pin. A wrong pin is not a cosmetic error — it makes Steam
+        // believe installed content is stale, which is the fake update loop.
+        std::unordered_map<uint64_t, uint64_t> ReadAcfInstalledManifests(AppId_t appId) {
+            const std::string acfPath = DecryptionKeyHook::FindAcfPath(appId);
+            if (acfPath.empty()) return {};
+
+            std::ifstream f(acfPath, std::ios::binary);
+            if (!f) return {};
+
+            std::string text;
+            {
+                std::string line;
+                while (std::getline(f, line)) {
+                    text += line;
+                    text.push_back('\n');
+                }
+            }
+            if (text.empty()) return {};
+
+            auto parsed = LumaCore::acf::ParseInstalledDepots(text, appId);
+            if (parsed.verdict == LumaCore::acf::Verdict::Truncated ||
+                parsed.verdict == LumaCore::acf::Verdict::WrongApp) {
+                // A file we cannot trust is not a partial answer: using the rows
+                // read so far would pin a subset and read as missing content.
+                LOG_PACKAGE_WARN("pinInstalled: appId={} appmanifest ignored ({}); keeping the Lua pins",
+                                 appId, LumaCore::acf::VerdictText(parsed.verdict));
+                return {};
+            }
+            return std::move(parsed.rows);
+        }
+    }  // namespace
+
+    void PinInstalledAppManifests(AppId_t appId) {
+        using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        if (IsSteamProvidedApp(appId)) {
+            LOG_PACKAGE_WARN("pinInstalled: appId={} owned/shared, skipping (real updates must flow)",
+                             appId);
+            return;
+        }
+        const auto installed = ReadAcfInstalledManifests(appId);
+        if (installed.empty()) {
+            LOG_PACKAGE_WARN("pinInstalled: appId={} has no installed depot manifests, nothing to pin",
+                             appId);
+            return;
+        }
+        size_t pinned = 0;
+        for (const auto& [depot, gid] : installed) {
+            if (ManifestOverrides.count(depot)) continue;          // explicit pin wins
+            if (kAutoUpdateDepots.count(depot)) continue;          // built-in opt-out
+            if (g_manifestAutoUpdate.count(static_cast<AppId_t>(depot))) continue;  // skipManifestPin
+            RecordManifestPin(depot, {gid, 0});
+            ++pinned;
+            LOG_PACKAGE_INFO("pinInstalled: depot={} -> installed gid={}", depot, gid);
+        }
+        LOG_PACKAGE_INFO("pinInstalled: appId={} pinned {} of {} depots", appId, pinned,
+                         static_cast<unsigned>(installed.size()));
+        PublishManifestPolicy();
+    }
+
     namespace {
         void PublishLuaCounts() {
             HookStatus::SetLuaCounts(Internal::g_fileDepots.size(),
@@ -205,8 +338,32 @@ namespace LuaLoader {
     }
 
     // ── per-file unload ───────────────────────────────────────────────────
-    void UnloadFile(const std::string& filePath) {
+    void UnloadFile(const std::string& rawPath) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        const auto filePath = std::filesystem::path(rawPath).lexically_normal().make_preferred().string();
+        std::unordered_set<uint64_t> changedPins;
+        if (auto pins = g_fileManifestPins.find(filePath); pins != g_fileManifestPins.end()) {
+            for (const auto& [depot, value] : pins->second) changedPins.insert(depot);
+            g_fileManifestPins.erase(pins);
+        }
+        if (auto skips = g_fileAutoUpdate.find(filePath); skips != g_fileAutoUpdate.end()) {
+            for (auto depot : skips->second) { changedPins.insert(depot); g_manifestAutoUpdate.erase(depot); }
+            g_fileAutoUpdate.erase(skips);
+            for (const auto& [file, depots] : g_fileAutoUpdate) g_manifestAutoUpdate.insert(depots.begin(), depots.end());
+        }
+        std::vector<std::string> pinFiles;
+        for (const auto& [file, pins] : g_fileManifestPins) pinFiles.push_back(file);
+        std::sort(pinFiles.begin(), pinFiles.end());
+        for (auto depot : changedPins) {
+            ManifestOverrides.erase(depot);
+            if (g_manifestAutoUpdate.contains(static_cast<AppId_t>(depot))) continue;
+            for (auto& file : pinFiles) {
+                auto pin = g_fileManifestPins[file].find(depot);
+                if (pin != g_fileManifestPins[file].end()) ManifestOverrides[depot] = pin->second;
+            }
+        }
+        PublishManifestPolicy();
         auto it = g_fileDepots.find(filePath);
         auto libraryIt = g_fileLibraryApps.find(filePath);
         auto statsIt = g_fileStatsApps.find(filePath);
@@ -275,6 +432,7 @@ namespace LuaLoader {
         LOG_PACKAGE_INFO("UnloadFile: removed {} depots, {} library roots, and {} stats roots from {}",
                          removedDepots, removedLibraryApps, removedStatsApps, filePath);
         PublishLuaCounts();
+        PublishManifestPolicy();
     }
 
     std::vector<AppId_t> TakePendingRemovals() {
@@ -302,8 +460,11 @@ namespace LuaLoader {
     }
 
     // ── single-file parser ───────────────────────────────────────────────
-    void ParseFile(const std::string& filePath) {
+    void ParseFile(const std::string& rawPath) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        PolicyBatch policyBatch;
+        const auto filePath = std::filesystem::path(rawPath).lexically_normal().make_preferred().string();
         if (!Initialize()) return;
 
         UnloadFile(filePath);
@@ -351,12 +512,6 @@ namespace LuaLoader {
                 if (TryParseUInt64Decimal(stem, val) && val > 0 && val <= UINT32_MAX) {
                     AppId_t fileAppId = static_cast<AppId_t>(val);
 
-                    if (OwnedAppIdSet.erase(fileAppId)) {
-                        LOG_PACKAGE_INFO("ParseFile: clearing owned status for appid={} (Lua re-added)", fileAppId);
-                    }
-                    if (FamilySharedAppIdSet.erase(fileAppId)) {
-                        LOG_PACKAGE_INFO("ParseFile: clearing family-shared status for appid={} (Lua re-added)", fileAppId);
-                    }
                     if (!DepotKeySet.count(fileAppId)) {
                         DepotKeySet[fileAppId] = "";
                         LOG_DEBUG("ParseFile: auto-registered appid={} from filename {}", fileAppId, stem);
@@ -406,13 +561,6 @@ namespace LuaLoader {
         {
             std::unordered_set<AppId_t> doneByLua = TakeManifestDoneByLua();
 
-            static const std::unordered_set<uint64_t> kAutoUpdateDepots = {
-                228981,228982,228983,228984,228985,228986,228987,
-                228988,228989,228990,229000,229001,229002,229003,
-                229004,229005,229006,229007,229010,229011,229012,
-                229020,229030,229031,229032,229033,220211,
-            };
-
             const char* pos = body.data();
             const char* end = body.data() + body.size();
             while (pos < end) {
@@ -455,7 +603,7 @@ namespace LuaLoader {
 
                 uint64_t parsedGid = 0;
                 if (TryParseUInt64Decimal(gidStr, parsedGid)) {
-                    ManifestOverrides[depotId] = { parsedGid, 0 };
+                    RecordManifestPin(depotId, {parsedGid, 0});
                     LOG_PACKAGE_INFO("setManifestid(fallback): depot={} gid={}", depotId, parsedGid);
                 }
                 ++pos;
@@ -464,11 +612,20 @@ namespace LuaLoader {
 
         ManifestFetch::ClearCache();
         PublishLuaCounts();
+        PublishManifestPolicy();
     }
 
     void ParseDirectory(const std::string& directory) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        PolicyBatch policyBatch;
         if (!Initialize()) return;
+
+        // Deferred removals land here: a "Remove this game" click purges
+        // everything except the .lua, whose path is queued for deletion at
+        // the next start. Deleting it before the scan means the app never
+        // loads — and the crash-prone live library-refresh never runs.
+        RemoveGame::ApplyPendingLuaDeletions();
 
         std::error_code ec;
         if (!std::filesystem::exists(directory, ec)) {
@@ -479,6 +636,7 @@ namespace LuaLoader {
             return;
         }
 
+        std::vector<std::filesystem::path> files;
         for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
             if (ec) break;
             if (!entry.is_regular_file()) continue;
@@ -487,8 +645,10 @@ namespace LuaLoader {
             // a later UnloadFile lookup hits the same g_fileDepots key.
             // Without this a slash flip between boot and runtime makes
             // the unload silently no-op.
-            ParseFile(entry.path().lexically_normal().make_preferred().string());
+            files.push_back(entry.path());
         }
+        std::sort(files.begin(), files.end());
+        for (auto path : files) ParseFile(path.lexically_normal().make_preferred().string());
 
         // The first directory pass populates DepotKeySet but we don't want
         // those entries to count as "post-startup additions" — they were
@@ -497,12 +657,30 @@ namespace LuaLoader {
         PublishLuaCounts();
     }
 
+    void ReloadDirectories(const std::vector<std::string>& directories) {
+        using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
+        PolicyBatch policyBatch;
+        std::unordered_set<std::string> loaded;
+        for (const auto& [file, ids] : g_fileDepots) loaded.insert(file);
+        for (const auto& [file, ids] : g_fileAutoUpdate) loaded.insert(file);
+        for (const auto& [file, pins] : g_fileManifestPins) loaded.insert(file);
+        for (const auto& file : loaded) UnloadFile(file);
+        Cleanup();
+        ManifestOverrides.clear(); g_fileManifestPins.clear();
+        g_manifestAutoUpdate.clear(); g_fileAutoUpdate.clear(); g_manifestDoneByLua.clear();
+        for (const auto& directory : directories) ParseDirectory(directory);
+        PublishManifestPolicy();
+        QueueStartupInjection();
+    }
+
     // ── startup injection ────────────────────────────────────────────────
     // Re-queue every loaded depot as a pending addition. RuntimeCapture
     // calls this after MarkLicenseAsChanged fires post-login so package 0
     // can absorb everything in one go via NotifyLicenseChanged.
     bool HasManifestCodeFunc() {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
         if (!g_lua_state) return false;
         lua_getglobal(g_lua_state, "fetch_manifest_code");
         bool isFn = lua_isfunction(g_lua_state, -1);
@@ -512,6 +690,7 @@ namespace LuaLoader {
 
     bool HasManifestCodeFuncEx() {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
         if (!g_lua_state) return false;
         lua_getglobal(g_lua_state, "fetch_manifest_code_ex");
         bool isFn = lua_isfunction(g_lua_state, -1);
@@ -521,6 +700,7 @@ namespace LuaLoader {
 
     uint64_t CallManifestFetchCode(uint64_t gid) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
         if (!g_lua_state) return 0;
         lua_getglobal(g_lua_state, "fetch_manifest_code");
         if (!lua_isfunction(g_lua_state, -1)) {
@@ -545,6 +725,7 @@ namespace LuaLoader {
 
     uint64_t CallManifestFetchCodeEx(AppId_t appId, AppId_t depotId, uint64_t gid) {
         using namespace Internal;
+        std::lock_guard lock(g_stateMutex);
         if (!g_lua_state) return 0;
         lua_getglobal(g_lua_state, "fetch_manifest_code_ex");
         if (!lua_isfunction(g_lua_state, -1)) {

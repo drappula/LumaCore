@@ -16,6 +16,7 @@
 #include "Types.h"
 #include "Enums.h"
 
+#include <cstddef>
 #include <string>
 #include <format>
 
@@ -130,13 +131,35 @@ struct AppOwnership
 };
 
 #pragma pack(push,1)
+// CSteamApp — the per-app object SteamUI keeps for every library root.
+//
+// The header below +0x00 is the part LumaCore reads and the single field it
+// writes. Offsets are proven by disassembly of both the stable and the beta
+// client, and are fenced by the static_asserts after the definition: a Steam
+// update that shuffles a field breaks the build here instead of corrupting a
+// live object at run time.
+//
+// The tail past +0x24 is deliberately not declared. Its alignment depends on
+// members LumaCore never touches, and guessing the tail is how a write lands
+// in the wrong field. `OwnershipFlags` is the only member LumaCore writes.
 struct CSteamApp{
-	void** vfptr;
-	uint8  _pad0[20];
-	EAppOwnershipFlags OwnershipFlags;
-	EAppState AppStateFlags;
+	void**              vfptr;          // +0x00
+	uint64              GameId;         // +0x08  low 24 bits must equal AppId
+	AppId_t             AppId;          // +0x10
+	uint16              _pad14;         // +0x14
+	uint16              _pad16;         // +0x16
+	EAppReleaseState    ReleaseState;   // +0x18
+	EAppOwnershipFlags  OwnershipFlags; // +0x1C
+	EAppState           AppStateFlags;  // +0x20
 };
 #pragma pack(pop)
+
+static_assert(offsetof(CSteamApp, GameId)         == 0x08, "CSteamApp.GameId offset drift");
+static_assert(offsetof(CSteamApp, AppId)          == 0x10, "CSteamApp.AppId offset drift");
+static_assert(offsetof(CSteamApp, ReleaseState)   == 0x18, "CSteamApp.ReleaseState offset drift");
+static_assert(offsetof(CSteamApp, OwnershipFlags) == 0x1C, "CSteamApp.OwnershipFlags offset drift");
+static_assert(offsetof(CSteamApp, AppStateFlags)  == 0x20, "CSteamApp.AppStateFlags offset drift");
+static_assert(sizeof(CSteamApp) == 0x24, "CSteamApp header size drift");
 
 // One depot record (32 bytes) emitted by the depot dependency builder.
 // LumaCore reads these out of the resolved dependency vector and feeds

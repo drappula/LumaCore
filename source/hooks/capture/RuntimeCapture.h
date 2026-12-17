@@ -77,14 +77,29 @@ namespace SteamCapture {
     // Mark package 0 as changed and trigger CClientAppManager_ProcessPendingLicenseUpdates
     // Requires pCUser to have been captured (happens on first natural call to
     // MarkLicenseAsChanged, which Steam makes during license load on startup).
+    // Must run on steamclient's main thread; RequestLicenseRefresh queues work
+    // for that thread from any caller.
     void NotifyLicenseChanged();
+
+    // Thread-safe request for a main-thread license refresh. The drain runs at
+    // the tail of hooked steamclient main-thread functions.
+    void RequestLicenseRefresh(const char* reason);
+
+    // Marks the boot Lua scan complete so startup package injection never
+    // runs against a partially parsed Lua set.
+    void MarkLuaLoaded();
+    bool IsLuaLoaded();
+
+    // Records the steamclient main thread (from a known main-thread hook) and
+    // drains queued startup/license work. Reentrant calls are ignored.
+    void DrainMainThreadWork(const char* hook);
 
     // Returns true when all captures needed by NotifyLicenseChanged are ready.
     // Used by the startup injection thread to know when it's safe to call NotifyLicenseChanged.
     bool IsReadyForNotify();
 
-    // Safe late retry for Package 0 capture misses. It only mutates package 0
-    // when Steam already exposed the same pointers the startup path uses.
+    // Safe late retry for Package 0 capture misses. Queues on-the-main-thread
+    // work so package 0 is only mutated from steamclient's main thread.
     void TryStartupPackageInjection(const char* reason);
 
     // Called when the game process first uses IClientNetworkingSockets (iface 46).

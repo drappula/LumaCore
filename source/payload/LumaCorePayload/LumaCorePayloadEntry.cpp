@@ -6,12 +6,19 @@
 #include "EpicOnlineBridge.h"
 #include "LcPayloadLogging.h"
 #include "PayloadPropagator.h"
+#include "WebHelperHtmlRedirect.h"
 
 #include <windows.h>
 #include <psapi.h>
 #include <string>
 
 namespace {
+
+    // Build tag baked into the image. LumaCore reads it out of this file before
+    // injecting, so a payload left behind by an older release is refused rather
+    // than loaded as code into a game. Exported too, for anything that would
+    // rather ask the loaded module than scan the file.
+    volatile const char kPayloadVersion[] = "LUMACORE_PAYLOAD_VER:" LUMACORE_VERSION;
 
     struct UNICODE_STRING_ { USHORT Length, MaximumLength; PWSTR Buffer; };
     struct LDR_DLL_NOTIF {
@@ -60,9 +67,27 @@ namespace {
         for (DWORD i = 0; i < needed / sizeof(HMODULE); ++i) TryInstall(mods[i]);
     }
 
+    // True when this process is Steam's CEF host. Those get the UI document
+    // redirect only — no game hooks, no DLL propagation.
+    bool IsSteamWebHelper() {
+        wchar_t exe[MAX_PATH] = {};
+        if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return false;
+        const wchar_t* slash = wcsrchr(exe, L'\\');
+        return slash && _wcsicmp(slash + 1, L"steamwebhelper.exe") == 0;
+    }
+
     DWORD WINAPI PayloadMain(LPVOID hSelf) {
         PayloadLog::Init(static_cast<HMODULE>(hSelf));
         PayloadLog::Write("payload attached");
+
+        if (IsSteamWebHelper()) {
+            // The UI document cannot be patched on disk (Steam re-downloads the
+            // client package when a verified file's size differs), so reads of
+            // steamui\index.html are redirected to our copy instead.
+            WebHelperHtml::Install(static_cast<HMODULE>(hSelf));
+            return 0;
+        }
+
         SelfPropagate::Install(static_cast<HMODULE>(hSelf));
         SubscribeToDllLoads();
         ScanLoadedModules();
@@ -77,4 +102,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             CloseHandle(h);
     }
     return TRUE;
+}
+
+// Keeps kPayloadVersion alive under /OPT:REF and lets a caller with the module
+// loaded read the tag directly instead of scanning the file.
+extern "C" __declspec(dllexport) const char* LumaCorePayloadVersion() {
+    return const_cast<const char*>(kPayloadVersion);
 }

@@ -8,7 +8,10 @@
 #include "hooks/client/DecryptionKeyHook.h"
 #include "hooks/client/IPCBus.h"
 #include "hooks/client/ManifestBind.h"
+#include "hooks/client/DepotManifestLoad.h"
+#include "runtime/ManifestFetch.h"
 #include "patterns/PatternFetcher.h"
+#include "patterns/RttiVtables.h"
 #include "hooks/capture/SteamCapture.h"
 #include "hooks/ui/SteamUI.h"
 #include "hooks/client/PacketRouter.h"
@@ -26,11 +29,13 @@ namespace LumaCore {
         DecryptionKeyHook::Install,
         IPCBus::Install,
         ManifestBind::Install,
+        DepotManifestLoad::Install,
         PacketRouter::Install,
         OnlineFixInject::Install,
         LicenseHooks::Install,
     };
     static constexpr HookOp kUninstallOrder[] = {
+        DepotManifestLoad::Uninstall,
         DepotKeys::Uninstall,
         DecryptionKeyHook::Uninstall,
         IPCBus::Uninstall,
@@ -46,10 +51,12 @@ namespace LumaCore {
     void Attach() { for (auto fn : kInstallOrder) fn(); }
 
     void Detach() {
+        ManifestFetch::Stop();
 #ifdef LUMACORE_DIAGNOSTICS_ENABLED
         Diagnostics::DumpForDetach();
 #endif
         for (auto fn : kUninstallOrder) fn();
         PatternFetcher::Reset();
+        LumaCore::rtti::Reset();
     }
 }

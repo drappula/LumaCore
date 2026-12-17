@@ -19,7 +19,7 @@ set "DO_CLEAN=1"
 :parse_args
 if "%~1"=="" goto args_done
 if /I "%~1"=="--no-pause"     ( set "NO_PAUSE=1"      & shift & goto parse_args )
-if /I "%~1"=="--debug-only"   ( set "BUILD_RELEASE=0" & shift & goto parse_args )
+if /I "%~1"=="--debug-only"   ( set "BUILD_RELEASE=0" & set "BUILD_DEBUG=1" & shift & goto parse_args )
 if /I "%~1"=="--release-only" ( set "BUILD_DEBUG=0"   & shift & goto parse_args )
 if /I "%~1"=="--clean"        ( set "DO_CLEAN=1"      & shift & goto parse_args )
 echo [WARN] Unknown argument: %~1
@@ -186,6 +186,9 @@ if "%BUILD_RELEASE%"=="1" (
         if exist "%BUILD_DIR%\Release\LumaCorePayload.dll" (
             copy /Y "%BUILD_DIR%\Release\LumaCorePayload.dll" "%OUT_DIR%\Release\" >nul
         )
+        if exist "%BUILD_DIR%\Release\version.dll" (
+            copy /Y "%BUILD_DIR%\Release\version.dll" "%OUT_DIR%\Release\" >nul
+        )
         echo [OK] Release DLLs copied to %OUT_DIR%\Release
     ) else (
         echo [SKIP] Release LumaCore.dll not produced.
@@ -201,6 +204,9 @@ if "%BUILD_DEBUG%"=="1" (
         )
         if exist "%BUILD_DIR%\Debug\LumaCorePayload.dll" (
             copy /Y "%BUILD_DIR%\Debug\LumaCorePayload.dll" "%OUT_DIR%\Debug\" >nul
+        )
+        if exist "%BUILD_DIR%\Debug\version.dll" (
+            copy /Y "%BUILD_DIR%\Debug\version.dll" "%OUT_DIR%\Debug\" >nul
         )
         echo [OK] Debug DLLs copied to %OUT_DIR%\Debug
     ) else (

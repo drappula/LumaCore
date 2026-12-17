@@ -1,0 +1,19 @@
+LIBRARY "version"
+EXPORTS
+    GetFileVersionInfoA = LcGetFileVersionInfoA @1
+    GetFileVersionInfoByHandle = LcGetFileVersionInfoByHandle @2
+    GetFileVersionInfoExA = LcGetFileVersionInfoExA @3
+    GetFileVersionInfoExW = LcGetFileVersionInfoExW @4
+    GetFileVersionInfoSizeA = LcGetFileVersionInfoSizeA @5
+    GetFileVersionInfoSizeExA = LcGetFileVersionInfoSizeExA @6
+    GetFileVersionInfoSizeExW = LcGetFileVersionInfoSizeExW @7
+    GetFileVersionInfoSizeW = LcGetFileVersionInfoSizeW @8
+    GetFileVersionInfoW = LcGetFileVersionInfoW @9
+    VerFindFileA = LcVerFindFileA @10
+    VerFindFileW = LcVerFindFileW @11
+    VerInstallFileA = LcVerInstallFileA @12
+    VerInstallFileW = LcVerInstallFileW @13
+    VerLanguageNameA = LcVerLanguageNameA @14
+    VerLanguageNameW = LcVerLanguageNameW @15
+    VerQueryValueA = LcVerQueryValueA @16
+    VerQueryValueW = LcVerQueryValueW @17

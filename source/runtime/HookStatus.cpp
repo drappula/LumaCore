@@ -4,6 +4,7 @@
 // See <https://www.gnu.org/licenses/> for the full license text.
 
 #include "HookStatus.h"
+#include "LumaCoreVersion.h"
 
 #include "runtime/Logger.h"
 #include "core/entry.h"
@@ -55,6 +56,7 @@ namespace HookStatus {
         std::string g_diversionStrategy;
         std::string g_diversionLastError;
         std::string g_steamUiAttachState;
+        std::string g_steamclientAttachState;
         int         g_steamUiAttachAttempts = 0;
         bool        g_activeFallbackUsed = false;
         bool        g_steamclientToml = false;
@@ -147,6 +149,11 @@ namespace HookStatus {
         std::string   g_lastStatsMatchSource;
         std::int32_t  g_lastStatsOriginalResult = -1;
         std::string   g_lastStatsFinalResult;
+        std::string   g_manifestAcquisition = "{}";
+        std::string   g_manifestHook = "{}";
+        std::string   g_manifestRecovery = "{}";
+        std::string   g_ipcRttiDrift = "{}";
+        std::string   g_onlineFixRoute = "none";
 
 #ifdef LUMACORE_LOGGING_ENABLED
         constexpr const char* kBuildConfig = "Debug";
@@ -157,7 +164,7 @@ namespace HookStatus {
 #endif
 
         constexpr const char* kLumaCoreBuildStamp = __DATE__ " " __TIME__;
-        constexpr const char* kLumaCoreVersion = "V36";
+        constexpr const char* kLumaCoreVersion = LUMACORE_VERSION;
         constexpr const char* kStartupCaptureRevision = "package0-early-capture-v1";
 
         // Conservative escaper for JSON string literals. The values we emit are
@@ -360,6 +367,9 @@ namespace HookStatus {
             out += "  \"steamui_attach_state\": \"";
             out += JsonEscape(g_steamUiAttachState);
             out += "\",\n";
+            out += "  \"steamclient_attach\": \"";
+            out += JsonEscape(g_steamclientAttachState);
+            out += "\",\n";
             out += "  \"steamui_attach_attempts\": ";
             out += std::to_string(g_steamUiAttachAttempts);
             out += ",\n";
@@ -483,7 +493,10 @@ namespace HookStatus {
             out += "  \"getsubscribed_buffer\": ";
             out += std::to_string(g_getSubscribedBuffer);
             out += ",\n";
-            out += "  \"last_cloud_appid\": ";
+            out += "  \"manifest_update\": " + g_manifestAcquisition;
+            out += ",\n  \"manifest_hook\": " + g_manifestHook;
+            out += ",\n  \"manifest_recovery\": " + g_manifestRecovery;
+            out += ",\n  \"last_cloud_appid\": ";
             out += std::to_string(g_lastCloudAppId);
             out += ",\n";
             out += "  \"last_cloud_tracked\": ";
@@ -590,6 +603,12 @@ namespace HookStatus {
             out += ",\n";
             out += "  \"last_stats_final_result\": \"";
             out += JsonEscape(g_lastStatsFinalResult);
+            out += "\",\n";
+            out += "  \"ipc_rtti_drift\": ";
+            out += g_ipcRttiDrift;
+            out += ",\n";
+            out += "  \"onlinefix_route\": \"";
+            out += JsonEscape(g_onlineFixRoute);
             out += "\",\n";
             out += "  \"diagnostic_reason\": \"";
             out += JsonEscape(DiagnosticReasonLocked());
@@ -737,6 +756,34 @@ namespace HookStatus {
         }
 
     }  // namespace
+
+    void RecordManifestRecovery(uint32_t app, std::string state, bool verified) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_manifestRecovery = "{\"app_id\":" + std::to_string(app) + ",\"state\":\"" + JsonEscape(state)
+            + "\",\"observed_reacquire\":" + (verified ? "true" : "false") + "}";
+        MaybeRepublishLocked();
+    }
+
+    void RecordManifestAcquisition(uint32_t app, uint32_t depot, uint64_t gid,
+        std::string state, std::string provider, std::string reason, int64_t retryEpoch) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_manifestAcquisition = "{\"app_id\":" + std::to_string(app) + ",\"depot_id\":" + std::to_string(depot)
+            + ",\"gid\":\"" + std::to_string(gid) + "\",\"state\":\"" + JsonEscape(state)
+            + "\",\"provider\":\"" + JsonEscape(provider) + "\",\"reason\":\"" + JsonEscape(reason)
+            + "\",\"retry_epoch\":" + std::to_string(retryEpoch) + "}";
+        MaybeRepublishLocked();
+    }
+
+    void RecordManifestHook(bool attached, uint32_t app, uint32_t depot, uint64_t gid,
+        int32_t original, uint64_t waitUs, uint64_t originalUs, std::string result) {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_manifestHook = std::string("{\"attached\":") + (attached ? "true" : "false")
+            + ",\"app_id\":" + std::to_string(app)
+            + ",\"depot_id\":" + std::to_string(depot) + ",\"gid\":\"" + std::to_string(gid)
+            + "\",\"original_result\":" + std::to_string(original) + ",\"wait_us\":" + std::to_string(waitUs)
+            + ",\"original_us\":" + std::to_string(originalUs) + ",\"result\":\"" + JsonEscape(result) + "\"}";
+        MaybeRepublishLocked();
+    }
 
     void SetBuildId(std::string buildId) {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -938,8 +985,19 @@ namespace HookStatus {
         MaybeRepublishLocked();
     }
 
-    void RecordSteamUiLateRetry(std::string result) {
+    void SetIpcRttiDrift(std::string json) {
         std::lock_guard<std::mutex> lk(g_mu);
+        g_ipcRttiDrift = json.empty() ? std::string("{}") : std::move(json);
+        MaybeRepublishLocked();
+    }
+
+    void SetOnlineFixRoute(std::string reason) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_onlineFixRoute = reason.empty() ? std::string("none") : std::move(reason);
+        MaybeRepublishLocked();
+    }
+
+    void RecordSteamUiLateRetry(std::string result) {        std::lock_guard<std::mutex> lk(g_mu);
         ++g_steamUiLateRetryCount;
         g_steamUiLateHookResult = std::move(result);
         MaybeRepublishLocked();
@@ -1035,6 +1093,12 @@ namespace HookStatus {
         g_steamUiAttachState = std::move(state);
         g_steamUiAttachAttempts = attempts;
         g_activeFallbackUsed = activeFallbackUsed;
+        MaybeRepublishLocked();
+    }
+
+    void SetSteamclientAttachState(std::string state) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_steamclientAttachState = std::move(state);
         MaybeRepublishLocked();
     }
 

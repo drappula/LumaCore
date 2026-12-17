@@ -3,6 +3,18 @@
 
 syntax = "proto2";
 
+message LumaContentManifestMetadata {
+    optional uint32 depot_id = 1;
+    optional uint64 gid_manifest = 2;
+    optional uint32 creation_time = 3;
+    optional bool filenames_encrypted = 4;
+    optional uint64 cb_disk_original = 5;
+    optional uint64 cb_disk_compressed = 6;
+    optional uint32 unique_chunks = 7;
+    optional uint32 crc_encrypted = 8;
+    optional uint32 crc_clear = 9;
+}
+
 // ============================================================
 // CMsgProtoBufHeader
 // ============================================================
@@ -187,6 +199,131 @@ message CMsgClientGetUserStatsResponse {
 	optional bytes schema = 4;
 	repeated .CMsgClientGetUserStatsResponse.Stats stats = 5;
 	repeated .CMsgClientGetUserStatsResponse.Achievement_Blocks achievement_blocks = 6;
+}
+
+// ============================================================
+// Player.GetGameAchievements / Player.GetUserAchievements
+// ============================================================
+// Newer Steam clients use this pair for the library achievement page.
+// The schema reply is public game data; the user-state reply is the account's
+// own unlock list, which the CM sends empty for an app the account doesn't
+// own. LumaCore captures the schema and rebuilds the state locally from the
+// user's own unlock ledger.
+message CPlayer_GetGameAchievements_Request {
+	optional uint32 appid = 1;
+	optional string language = 2;
+	optional bool hash_only = 3;
+}
+
+message CPlayer_GetGameAchievements_Response {
+	message Achievement {
+		optional string internal_name = 1;
+		optional string localized_name = 2;
+		optional string localized_desc = 3;
+		optional string icon = 4;
+		optional string icon_gray = 5;
+		optional bool hidden = 6;
+		optional string player_percent_unlocked = 7;
+		optional uint32 internal_key = 8;
+		optional int32 min_progress_int = 9;
+		optional int32 max_progress_int = 10;
+		optional uint32 groupid = 11;
+		optional bool archived = 12;
+		optional int32 progress_type = 13;
+		optional float min_progress_float = 14;
+		optional float max_progress_float = 15;
+	}
+
+	message Group {
+		optional uint32 groupid = 1;
+		optional string localized_name = 2;
+		optional uint32 dlcappid = 3;
+		optional bool archived = 4;
+		optional bool developeronly = 5;
+		optional uint32 order = 6;
+		optional bool ispublic = 7;
+		optional uint32 total_achievements = 8;
+		optional uint32 completion_achievements = 9;
+	}
+
+	repeated Achievement achievements = 1;
+	optional int32 schema_version = 2;
+	repeated Group groups = 3;
+	optional uint32 schema_hash = 4;
+}
+
+message CPlayer_GetUserAchievements_Request {
+	optional uint64 steamid = 1;
+	optional uint32 appid = 2;
+}
+
+message CPlayer_GetUserAchievements_Response {
+	message Achievement {
+		optional uint32 internal_key = 1;
+		optional bool unlocked = 2;
+		optional fixed32 unlock_time = 3;
+		optional int32 progress_int = 4;
+		optional float progress_float = 5;
+	}
+
+	message Group {
+		optional uint32 groupid = 1;
+		optional bool is_achievable = 2;
+		optional uint32 completed_achievements = 3;
+		optional bool is_completed = 4;
+		optional fixed32 time_completed = 9;
+	}
+
+	repeated Achievement achievements = 1;
+	optional int32 schema_version = 2;
+	optional uint32 schema_hash = 3;
+	repeated Group groups = 4;
+}
+
+// WebUI variant of the achievement page (newer clients). gameid is the only
+// request field; the account being queried is CMsgProtoBufHeader.steamid.
+message CAchievements_GetInfo_Request {
+	optional uint64 gameid = 1;
+}
+
+message CAchievements_GetInfo_Response {
+	message Info {
+		optional string id = 1;
+		optional string name = 2;
+		optional string desc = 3;
+		optional string image_url_achieved = 4;
+		optional string image_url_not_achieved = 5;
+		optional bool achieved = 6;
+		optional uint32 unlock_time = 7;
+	}
+
+	repeated Info achievements = 1;
+}
+
+message CAchievements_GetUserAchievements_Request {
+	optional uint64 gameid = 1;
+}
+
+message CAchievements_GetUserAchievements_Response {
+	message Achievement {
+		optional uint32 internal_key = 1;
+		optional bool unlocked = 2;
+		optional fixed32 unlock_time = 3;
+		optional int32 progress_int = 4;
+		optional float progress_float = 5;
+	}
+
+	message Group {
+		optional uint32 groupid = 1;
+		optional bool is_achievable = 2;
+		optional uint32 completed_achievements = 3;
+		optional bool is_completed = 4;
+		optional fixed32 time_completed = 9;
+	}
+
+	repeated Achievement achievements = 1;
+	repeated Group groups = 2;
+	optional int32 schema_version = 3;
 }
 
 message CContentServerDirectory_GetManifestRequestCode_Request {

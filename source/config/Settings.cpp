@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <mutex>
 #include <string_view>
+#include <algorithm>
+#include <atomic>
 
 namespace Settings {
 
@@ -17,14 +19,12 @@ namespace Settings {
         std::string g_loadedPath;
         std::filesystem::file_time_type g_loadedStamp{};
         bool g_haveStamp = false;
+        std::atomic<std::shared_ptr<const ManifestUpdate::Config>> g_manifestConfig{std::make_shared<const ManifestUpdate::Config>()};
+        uint64_t g_manifestRevision = 0;
 
         std::vector<std::string> DefaultManifestUrls()
         {
-            return {
-                "https://manifest.opensteamtool.com/{gid}",
-                "https://manifest.steam.run/api/manifest/{gid}",
-                "http://gmrc.wudrm.com/manifest/{gid}",
-            };
+            return {};
         }
 
         std::vector<std::string> DefaultManifestTrustedHosts()
@@ -33,6 +33,7 @@ namespace Settings {
                 "manifest.opensteamtool.com",
                 "manifest.steam.run",
                 "gmrc.wudrm.com",
+                "manifest.luastools.xyz",
             };
         }
 
@@ -42,17 +43,24 @@ namespace Settings {
             verbose = true;
             luaPaths.clear();
             patternMirror.clear();
-            patternGitflicEnabled = true;
             patternRequireSigned = false;
             manifestFetchUrls = DefaultManifestUrls();
             manifestFetchTrustedHosts = DefaultManifestTrustedHosts();
             manifestFetchTimeoutSec = 12;
+            manifestFetchArchiveEnabled = true;
+            manifestFetchArchiveUrl = "https://manifest.luastools.xyz/m/{depotid}/{gid}";
+            manifestFetchArchiveDir.clear();
             statsEnableApi = true;
             processExtensionEnabled = false;
             processExtensionX86.clear();
             processExtensionX64.clear();
             onlineFixInjectEnabled = true;
+            onlineFixShowPresence = true;
+            onlineFixMaskApps.clear();
+            onlineFixPresenceApps.clear();
+            onlineFixExcludeApps.clear();
             steamstubAutoEnabled = false;
+            cefDebugPort = 0;
         }
 
         void RememberStamp(const std::filesystem::path& cfgPath)
@@ -64,6 +72,62 @@ namespace Settings {
             } else {
                 g_haveStamp = false;
             }
+        }
+
+        void PublishManifestConfig(const toml::table& table, const std::filesystem::path& root) {
+            auto c = std::make_shared<ManifestUpdate::Config>();
+            c->revision = ++g_manifestRevision;
+            c->steamRoot = root;
+            c->codeUrls = manifestFetchUrls;
+            c->codeTimeoutSec = std::clamp(manifestFetchTimeoutSec, 1, 60);
+            auto bounded = [](const toml::table& t, const char* key, int value, int low, int high) {
+                return static_cast<int>(std::clamp(t[key].value_or(int64_t(value)), int64_t(low), int64_t(high)));
+            };
+            if (auto t = table["manifest_update"].as_table()) {
+                c->enabled = (*t)["enabled"].value_or(false);
+                if (auto sources = (*t)["sources"].as_array()) {
+                    c->sources.clear();
+                    for (auto& node : *sources) {
+                        if (auto s = node.value<std::string>(); s && c->sources.size() < 8
+                            && std::find(c->sources.begin(), c->sources.end(), *s) == c->sources.end()) c->sources.push_back(*s);
+                    }
+                }
+                c->preseedWaitMs = bounded(*t, "preseed_wait_ms", 5000, 0, 10000);
+                c->requestDeadlineSec = bounded(*t, "request_deadline_sec", 60, 1, 180);
+                c->providerTimeoutSec = bounded(*t, "provider_timeout_sec", 15, 1, 60);
+                c->negativeTtlSec = bounded(*t, "negative_ttl_sec", 600, 1, 3600);
+                c->maxManifestBytes = bounded(*t, "max_manifest_bytes", 67108864, 1024, 67108864);
+                c->maxBundleBytes = bounded(*t, "max_bundle_bytes", 134217728, 1024, 134217728);
+                c->credentialsFile = std::filesystem::u8path((*t)["credentials_file"].value_or(std::string("lumacore/provider_credentials.dat")));
+                c->archiveUrl = (*t)["archive_url"].value_or(c->archiveUrl);
+                c->wudrmUrl = (*t)["free_wudrm_url"].value_or(c->wudrmUrl);
+                c->manifestdexUrl = (*t)["free_manifestdex_url"].value_or(c->manifestdexUrl);
+                c->steamrunUrl = (*t)["free_steamrun_url"].value_or(c->steamrunUrl);
+                c->cdnDirectoryUrl = (*t)["cdn_directory_url"].value_or(c->cdnDirectoryUrl);
+                c->cdnManifestUrl = (*t)["cdn_manifest_url"].value_or(c->cdnManifestUrl);
+                c->freeCodeTimeoutSec = bounded(*t, "free_code_timeout_sec", 6, 1, 30);
+                c->wudrmUserAgent = (*t)["free_wudrm_user_agent"].value_or(c->wudrmUserAgent);
+                c->manifestdexUserAgent = (*t)["free_manifestdex_user_agent"].value_or(c->manifestdexUserAgent);
+                c->steamrunUserAgent = (*t)["free_steamrun_user_agent"].value_or(c->steamrunUserAgent);
+                c->ryuuCredentialType = (*t)["ryuu_credential_type"].value_or(std::string("premium"));
+                c->emptyDepotGuard = (*t)["empty_depot_guard"].value_or(false);
+                c->backupEnabled = (*t)["backup_enabled"].value_or(false);
+                c->restoreOnStart = (*t)["restore_on_start"].value_or(false);
+                c->retryDebugDelivery = (*t)["retry_debug_delivery"].value_or(false);
+                if (auto dirs = (*t)["local_sources"].as_array()) {
+                    for (auto& node : *dirs) if (auto s = node.value<std::string>(); s && c->localSources.size() < 16)
+                        c->localSources.push_back(std::filesystem::u8path(*s));
+                }
+            } else if (auto legacy = table["manifest_fetch"].as_table(); legacy &&
+                (legacy->contains("archive_enabled") || legacy->contains("archive_url") || legacy->contains("archive_dir"))) {
+                c->enabled = manifestFetchArchiveEnabled;
+                c->sources = {"custom"};
+                c->archiveUrl = manifestFetchArchiveUrl;
+                if (!manifestFetchArchiveDir.empty()) c->localSources.push_back(std::filesystem::u8path(manifestFetchArchiveDir));
+                LOG_INFO("Settings: migrated manifest_fetch.archive_* to local-first acquisition; archive_dir is a source");
+            }
+            if (!c->codeUrls.empty()) LOG_WARN("Settings: manifest_fetch.urls is request-code compatibility; prefer manifest_update");
+            g_manifestConfig.store(std::move(c));
         }
     }
 
@@ -103,6 +167,7 @@ namespace Settings {
         ResetConfigValues();
 
         if (!std::filesystem::exists(cfgPath)) {
+            PublishManifestConfig({}, cfgPath.parent_path());
             RememberStamp(cfgPath);
             LOG_INFO("Settings: config not found at '{}', using defaults", configPath);
             return;
@@ -133,8 +198,8 @@ namespace Settings {
             if (auto patternTbl = tbl["pattern_fetch"].as_table()) {
                 if (auto m = (*patternTbl)["mirror"].value<std::string>())
                     patternMirror = *m;
-                if (auto g = (*patternTbl)["gitflic_enabled"].value<bool>())
-                    patternGitflicEnabled = *g;
+                if ((*patternTbl).contains("gitflic_enabled"))
+                    LOG_INFO("Settings: pattern_fetch.gitflic_enabled is obsolete; patterns use LuaTools and its mirrors");
                 if (auto r = (*patternTbl)["require_signed"].value<bool>())
                     patternRequireSigned = *r;
             }
@@ -152,14 +217,14 @@ namespace Settings {
                         if (auto s = elem.value<std::string>())
                             chain.push_back(*s);
                     }
-                    if (!chain.empty())
-                        manifestFetchUrls = std::move(chain);
+                    manifestFetchUrls = std::move(chain);
                 } else if (auto u = (*mfetch)["url"].value<std::string>()) {
                     manifestFetchUrls = { *u };
                 }
                 if (auto t = (*mfetch)["timeout_sec"].value<int64_t>())
                     manifestFetchTimeoutSec = static_cast<int>(*t);
                 if (auto hosts = (*mfetch)["trusted_hosts"].as_array()) {
+                    LOG_WARN("Settings: manifest_fetch.trusted_hosts is obsolete; explicit URLs use same-origin redirects only");
                     std::vector<std::string> allow;
                     allow.reserve(hosts->size());
                     for (const auto& elem : *hosts) {
@@ -168,6 +233,12 @@ namespace Settings {
                     }
                     manifestFetchTrustedHosts = std::move(allow);
                 }
+                if (auto a = (*mfetch)["archive_enabled"].value<bool>())
+                    manifestFetchArchiveEnabled = *a;
+                if (auto u = (*mfetch)["archive_url"].value<std::string>())
+                    manifestFetchArchiveUrl = *u;
+                if (auto d = (*mfetch)["archive_dir"].value<std::string>())
+                    manifestFetchArchiveDir = *d;
             }
 
             // [stats]
@@ -190,6 +261,20 @@ namespace Settings {
             if (auto of = tbl["onlinefix"].as_table()) {
                 if (auto v = (*of)["inject_enabled"].value<bool>())
                     onlineFixInjectEnabled = *v;
+                if (auto v = (*of)["show_presence"].value<bool>())
+                    onlineFixShowPresence = *v;
+                auto readApps = [&of](const char* key, std::vector<uint32_t>& out) {
+                    auto arr = (*of)[key].as_array();
+                    if (!arr) return;
+                    out.clear();
+                    for (auto& node : *arr) {
+                        if (auto v = node.value<int64_t>(); v && *v > 0 && out.size() < 512)
+                            out.push_back(static_cast<uint32_t>(*v));
+                    }
+                };
+                readApps("mask_apps", onlineFixMaskApps);
+                readApps("presence_apps", onlineFixPresenceApps);
+                readApps("exclude_apps", onlineFixExcludeApps);
             }
 
             // [boot]
@@ -204,12 +289,18 @@ namespace Settings {
                     steamstubAutoEnabled = *v;
             }
 
-            std::string urlsLog;
-            for (const auto& u : manifestFetchUrls) {
-                if (!urlsLog.empty()) urlsLog += " | ";
-                urlsLog += u;
+            // [dev]
+            if (auto dev = tbl["dev"].as_table()) {
+                if (auto v = (*dev)["cef_debug_port"].value<int64_t>()) {
+                    // 0 = off; anything outside the port range is ignored
+                    // rather than silently clamped.
+                    if (*v <= 0) cefDebugPort = 0;
+                    else if (*v <= 65535) cefDebugPort = static_cast<int>(*v);
+                }
             }
-            if (urlsLog.empty()) urlsLog = "<disabled>";
+
+            PublishManifestConfig(tbl, cfgPath.parent_path());
+            std::string urlsLog = std::to_string(manifestFetchUrls.size()) + " configured";
 
             std::string trustedLog;
             for (const auto& h : manifestFetchTrustedHosts) {
@@ -221,6 +312,8 @@ namespace Settings {
             LOG_INFO("Settings: log.level={} log.verbose={} lua.paths_count={} "
                      "pattern_fetch.mirror={} manifest_fetch.urls=[{}] "
                      "manifest_fetch.timeout_sec={} manifest_fetch.trusted_hosts=[{}] "
+                     "manifest_fetch.archive_enabled={} manifest_fetch.archive_url={} "
+                     "manifest_fetch.archive_dir={} "
                      "stats.enable_api={} process_extension.enabled={} "
                      "onlinefix.inject_enabled={} steamstub.auto_enabled={}",
                      LevelName(logLevel), verbose ? "true" : "false",
@@ -229,10 +322,17 @@ namespace Settings {
                      urlsLog,
                      manifestFetchTimeoutSec,
                      trustedLog,
+                     manifestFetchArchiveEnabled ? "true" : "false",
+                     manifestFetchArchiveUrl.empty() ? "<none>" : "<configured>",
+                     manifestFetchArchiveDir.empty() ? "<auto>" : manifestFetchArchiveDir,
                      statsEnableApi ? "true" : "false",
                      processExtensionEnabled ? "true" : "false",
                      onlineFixInjectEnabled ? "true" : "false",
                      steamstubAutoEnabled ? "true" : "false");
+            if (cefDebugPort > 0) {
+                LOG_INFO("Settings: dev.cef_debug_port={} (steamwebhelper will accept "
+                         "DevTools on 127.0.0.1:{})", cefDebugPort, cefDebugPort);
+            }
             RememberStamp(cfgPath);
 
         } catch (const toml::parse_error& e) {
@@ -248,6 +348,10 @@ namespace Settings {
     {
         std::scoped_lock lock(g_reloadLock);
         LoadUnlocked(configPath);
+    }
+
+    std::shared_ptr<const ManifestUpdate::Config> ManifestConfig() {
+        return g_manifestConfig.load();
     }
 
     ReloadResult ReloadIfChanged()

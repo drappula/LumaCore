@@ -6,6 +6,7 @@
 #pragma once
 
 #include <windows.h>
+#include "patterns/PatternSources.h"
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -14,8 +15,8 @@
 #include <vector>
 
 // Runtime pattern fetcher. Hashes the on-disk Steam DLL backing a loaded module,
-// pulls a matching <sha>.toml from the user pattern repo (with jsDelivr CDN
-// secondary and a local cache under <Steam>\lumacore\pattern\), parses it, and
+// pulls a matching <sha>.toml from LuaTools (with GitHub and jsDelivr mirrors
+// and a local cache under <Steam>\lumacore\pattern\luatools\), parses it, and
 // exposes a name-keyed Lookup so ByteScan can resolve hook addresses against
 // the live binary instead of compiled-in byte arrays.
 namespace PatternFetcher {
@@ -52,25 +53,19 @@ namespace PatternFetcher {
         std::string            error;
     };
 
-    enum class Source {
-        None,
-        UserMirror,
-        Github,
-        Cdn,
-        Gitflic,
-        Cache,
-    };
+    using Source = PatternSources::Source;
 
-    // Returns "user-mirror", "github", "cdn", "cache", "none" for log messages.
+    // Returns the shared source name for log messages and status reporting.
     const char* SourceToStr(Source s);
 
     // Runs the cache-first / network-fallback load chain on the calling
     // thread. Caller wraps this in a detached worker so the Steam loader
     // thread never blocks on network IO. subdir must be "steamclient" or
     // "steamui" — picks the matching folder under the pattern repo for the
-    // network fetch. The local cache is flat at <Steam>\lumacore\pattern\
+    // network fetch. The local cache is flat at <Steam>\lumacore\pattern\luatools\
     // <sha>.toml since the SHA is unique per module on disk.
     PatternResult LoadFor(HMODULE moduleHandle, const char* subdir);
+    bool RefreshIfMissing(HMODULE moduleHandle, const char* subdir, const char* requiredName);
 
     // Returns the most recently loaded result for the module handle. Hook
     // installers ask this from ByteSearch when resolving a function name.
@@ -79,7 +74,7 @@ namespace PatternFetcher {
     const PatternResult& Get(HMODULE moduleHandle);
 
     // Cache-only sync load. Hashes the module, reads
-    // <Steam>\lumacore\pattern\<sha>.toml if present, installs the entries,
+    // <Steam>\lumacore\pattern\luatools\<sha>.toml if present, installs the entries,
     // and returns. No network IO. Used by InitThread to prime the runtime
     // map before hooks install so the LM_INSTALL macros can hit the runtime
     // path on the very first hook installer instead of racing the network
